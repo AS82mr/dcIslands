@@ -1,0 +1,23 @@
+{
+  "id": "dcisland",
+  "name": "dcIsland",
+  "version": "0.1.0",
+  "license": "MIT",
+  "by": "community",
+  "author": "AS82mr",
+  "uninstall": "--uninstall",
+  "source": "https://github.com/AS82mr/dcIsland",
+  "repository": "https://github.com/AS82mr/dcIsland",
+  "icon": "https://raw.githubusercontent.com/AS82mr/dcIsland/main/assets/dcisland-256.png",
+  "summary": "Dynamic Island & central companion hub for Windows and RustyFiles: live music controls with album art, volume HUD, Windows notifications, and connected addons like HyperGit.",
+  "description": "A standalone Dynamic Island desktop bar that sits on the top edge (as a floating Dynamic Island pill or a flush MacBook-style Notch), snaps to the left or right edge, or floats anywhere on screen. Automatically shows active media playback with album art, accent tinting, animated equalizer, and transport controls; pops a compact volume and mute HUD when you adjust volume or scroll over the pill; surfaces incoming Windows 11 notifications; and acts as a local companion hub where addons like HyperGit register, stream live repo activity, send commit/push alerts, and open in one click. Mirrors your RustyFiles theme, font, and accent color when enabled and supports in-app updates.",
+  "usage": "Launch dcIsland and hover or click the top island pill to open Media, Notifications, Addons, and Settings. Scroll directly over the collapsed pill to adjust system volume, drag to reposition or snap to any screen edge, and toggle between Dynamic Island and MacBook Notch styles in Settings. Press Ctrl+Alt+I to toggle from anywhere. Companion addons like HyperGit connect automatically over local loopback IPC.",
+  "platform": ["windows-x64"],
+  "engine": "rf-gpui (DirectX 11)",
+  "launch": {
+    "executable": "dcisland.exe",
+    "args": ["--show"],
+    "context": ["desktop", "hub"],
+    "theme_sync": "%APPDATA%\\rustyfiles\\settings.toml"
+  }
+}
