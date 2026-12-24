@@ -9,7 +9,7 @@ pub mod platform {
     use std::time::Duration;
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
@@ -28,13 +28,14 @@ pub mod platform {
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CS_DROPSHADOW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClientRect, GetCursorPos,
-        GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
-        SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, WM_HOTKEY, WS_BORDER, WS_CAPTION, WS_CLIPSIBLINGS, WS_DLGFRAME,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        CS_DROPSHADOW, CallNextHookEx, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClientRect,
+        GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, KBDLLHOOKSTRUCT, MSG,
+        PM_REMOVE, PeekMessageW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WS_BORDER, WS_CAPTION,
+        WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows::core::PCWSTR;
 
@@ -401,6 +402,70 @@ pub mod platform {
                 thread::sleep(Duration::from_millis(16));
             }
             let _ = UnregisterHotKey(None, id);
+        });
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HwKeyEvent {
+        Volume,
+        Media,
+    }
+
+    static HW_KEY_TX: OnceLock<std::sync::Mutex<Option<Sender<HwKeyEvent>>>> = OnceLock::new();
+
+    unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        unsafe {
+            if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) && lparam.0 != 0 {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let ev = match kb.vkCode {
+                    0xAD | 0xAE | 0xAF => Some(HwKeyEvent::Volume), // MUTE / VOL_DOWN / VOL_UP
+                    0xB0 | 0xB1 | 0xB3 => Some(HwKeyEvent::Media),  // NEXT / PREV / PLAY_PAUSE
+                    _ => None,
+                };
+                if let Some(e) = ev {
+                    if let Some(mtx) = HW_KEY_TX.get() {
+                        if let Ok(guard) = mtx.try_lock() {
+                            if let Some(ref tx) = *guard {
+                                let _ = tx.send(e);
+                            }
+                        }
+                    }
+                }
+            }
+            CallNextHookEx(None, code, wparam, lparam)
+        }
+    }
+
+    /// Passive read-only `WH_KEYBOARD_LL` observer for hardware Volume & Media keys.
+    /// Always calls `CallNextHookEx` immediately — never intercepts or blocks keys.
+    pub fn spawn_hw_key_observer(stop: std::sync::Arc<AtomicBool>, on_event: impl Fn(HwKeyEvent) + Send + 'static) {
+        let (tx, rx) = channel::<HwKeyEvent>();
+        let mtx = HW_KEY_TX.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut g) = mtx.lock() {
+            *g = Some(tx);
+        }
+        thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                on_event(ev);
+            }
+        });
+        thread::spawn(move || unsafe {
+            let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) else {
+                return;
+            };
+            let mut msg = MSG::default();
+            while !stop.load(Ordering::Relaxed) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = msg.message;
+                }
+                thread::sleep(Duration::from_millis(12));
+            }
+            let _ = UnhookWindowsHookEx(hook);
+            if let Some(mtx) = HW_KEY_TX.get() {
+                if let Ok(mut g) = mtx.lock() {
+                    *g = None;
+                }
+            }
         });
     }
 

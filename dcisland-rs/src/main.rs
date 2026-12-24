@@ -10,8 +10,10 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 mod audio;
+mod brightness;
 mod config;
 mod hub;
+mod kbd_backlight;
 mod media;
 mod notifications;
 mod spring;
@@ -101,11 +103,23 @@ fn main() {
     let initial_cfg = config::load();
     let media_svc = Arc::new(media::MediaService::start());
     let audio_svc = Arc::new(audio::AudioService::start());
+    let bright_svc = Arc::new(brightness::BrightnessService::start());
+    let kbd_svc = Arc::new(kbd_backlight::KbdBacklightService::start());
     let notif_svc = Arc::new(notifications::NotificationWatcher::start());
     let hub = Arc::new(hub::AddonHub::start(!is_isolated));
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded::<HostCmd>();
     let stop = Arc::new(AtomicBool::new(false));
+
+    // Passive shell-hooked observer for hardware Volume / Media keys (zero interception!)
+    {
+        let a_hk = audio_svc.clone();
+        let m_hk = media_svc.clone();
+        win::platform::spawn_hw_key_observer(stop.clone(), move |ev| match ev {
+            win::platform::HwKeyEvent::Volume => a_hk.poke(),
+            win::platform::HwKeyEvent::Media => m_hk.poke(),
+        });
+    }
 
     if !is_isolated {
         let tx_hk = cmd_tx.clone();
@@ -120,6 +134,8 @@ fn main() {
 
     let media_open = media_svc.clone();
     let audio_open = audio_svc.clone();
+    let bright_open = bright_svc.clone();
+    let kbd_open = kbd_svc.clone();
     let notif_open = notif_svc.clone();
     let hub_open = hub.clone();
 
@@ -185,6 +201,8 @@ fn main() {
                         start_expanded,
                         media_open.clone(),
                         audio_open.clone(),
+                        bright_open.clone(),
+                        kbd_open.clone(),
                         notif_open.clone(),
                         hub_open.clone(),
                         window,
@@ -305,6 +323,9 @@ fn main() {
                                         if now.duration_since(st) >= Duration::from_millis(v.cfg.hover_dwell_ms.max(55)) {
                                             enter_since = None;
                                             v.set_pill_reveal(1.0, cx);
+                                            if v.cfg.expand_on_hover {
+                                                v.set_expanded(true, false, cx);
+                                            }
                                         }
                                     } else {
                                         enter_since = None;
@@ -312,6 +333,26 @@ fn main() {
                                     }
                                 } else {
                                     v.set_pill_reveal(1.0, cx);
+                                    if v.cfg.expand_on_hover {
+                                        let (pl, pt, pw, ph) = v.active_pill_screen_rect((l, t, r, b));
+                                        let pad = 8.0 * scale;
+                                        let rx0 = l as f32 + pl * scale - pad;
+                                        let ry0 = t as f32 + pt * scale - pad;
+                                        let rx1 = rx0 + pw * scale + pad * 2.0;
+                                        let ry1 = ry0 + ph * scale + pad * 2.0;
+                                        let inside = (cx_px as f32) >= rx0 && (cx_px as f32) <= rx1 && (cy_px as f32) >= ry0 && (cy_px as f32) <= ry1;
+                                        if inside {
+                                            let st = *enter_since.get_or_insert(now);
+                                            if now.duration_since(st) >= Duration::from_millis(v.cfg.hover_dwell_ms.max(85)) {
+                                                enter_since = None;
+                                                v.set_expanded(true, false, cx);
+                                            }
+                                        } else {
+                                            enter_since = None;
+                                        }
+                                    } else {
+                                        enter_since = None;
+                                    }
                                 }
                             } else if !v.cfg.pinned_open && now >= v.grace_until {
                                 let (pl, pt, pw, ph) = v.active_pill_screen_rect((l, t, r, b));
@@ -333,7 +374,7 @@ fn main() {
                             }
                         });
                     });
-                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
                 }
             })
             .detach();

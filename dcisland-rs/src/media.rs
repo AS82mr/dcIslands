@@ -1,15 +1,15 @@
 //! Native Windows SMTC (System Media Transport Controls) live media engine.
 //!
-//! Fetches active track title, artist, album, app name, playback state, progress timeline,
-//! album cover PNG (cached under `%TEMP%\dcisland_art`), and dominant vibrant accent color
-//! directly from Spotify, Apple Music, Chrome, Edge, YouTube Music, VLC, and more.
+//! Fetches active track title, artist, album, app name, playback state, smooth extrapolated
+//! timeline position, album cover PNG (cached under `%TEMP%\dcisland_art`), and dominant
+//! vibrant accent color directly from Spotify, Apple Music, Chrome, Edge, YouTube Music, VLC.
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
@@ -20,7 +20,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 
 use crate::updater;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MediaSnapshot {
     pub has_media: bool,
     pub is_playing: bool,
@@ -30,14 +30,65 @@ pub struct MediaSnapshot {
     pub app_name: String,
     pub position_secs: f64,
     pub duration_secs: f64,
+    pub timeline_anchor: Instant,
     pub art_path: Option<PathBuf>,
     pub accent_rgb: u32,
 }
 
+impl Default for MediaSnapshot {
+    fn default() -> Self {
+        Self {
+            has_media: false,
+            is_playing: false,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            app_name: String::new(),
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            timeline_anchor: Instant::now(),
+            art_path: None,
+            accent_rgb: 0x00B7C3,
+        }
+    }
+}
+
+impl PartialEq for MediaSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.has_media == other.has_media
+            && self.is_playing == other.is_playing
+            && self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.app_name == other.app_name
+            && (self.position_secs - other.position_secs).abs() < 0.25
+            && (self.duration_secs - other.duration_secs).abs() < 0.25
+            && self.art_path == other.art_path
+            && self.accent_rgb == other.accent_rgb
+    }
+}
+
 impl MediaSnapshot {
-    pub fn progress(&self) -> f32 {
+    /// Smoothly extrapolates current playback position at 240 Hz between SMTC polls.
+    pub fn live_position_secs(&self, now: Instant) -> f64 {
+        if !self.has_media {
+            return 0.0;
+        }
+        let base = if self.is_playing {
+            self.position_secs + now.saturating_duration_since(self.timeline_anchor).as_secs_f64()
+        } else {
+            self.position_secs
+        };
         if self.duration_secs > 0.5 {
-            (self.position_secs / self.duration_secs).clamp(0.0, 1.0) as f32
+            base.clamp(0.0, self.duration_secs)
+        } else {
+            base.max(0.0)
+        }
+    }
+
+    pub fn live_progress(&self, now: Instant) -> f32 {
+        if self.duration_secs > 0.5 {
+            (self.live_position_secs(now) / self.duration_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
         }
@@ -49,6 +100,8 @@ pub enum MediaCmd {
     TogglePlayPause,
     Next,
     Previous,
+    Seek(f64),
+    Poke,
 }
 
 pub struct MediaService {
@@ -75,10 +128,21 @@ impl MediaService {
                 .and_then(|op| op.join().ok());
 
             loop {
-                // Drain pending media transport controls immediately
+                let first_cmd = match rx.recv_timeout(Duration::from_millis(120)) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+
                 if let Some(ref m) = mgr {
-                    while let Ok(cmd) = rx.try_recv() {
+                    let mut did_cmd = false;
+                    let mut run_cmd = |cmd: MediaCmd| {
+                        if matches!(cmd, MediaCmd::Poke) {
+                            did_cmd = true;
+                            return;
+                        }
                         if let Some(sess) = pick_session(m) {
+                            did_cmd = true;
                             match cmd {
                                 MediaCmd::TogglePlayPause => {
                                     let _ = sess.TryTogglePlayPauseAsync().and_then(|op| op.join());
@@ -89,8 +153,23 @@ impl MediaService {
                                 MediaCmd::Previous => {
                                     let _ = sess.TrySkipPreviousAsync().and_then(|op| op.join());
                                 }
+                                MediaCmd::Seek(secs) => {
+                                    let ticks = (secs.max(0.0) * 10_000_000.0).round() as i64;
+                                    let _ = sess.TryChangePlaybackPositionAsync(ticks).and_then(|op| op.join());
+                                }
+                                MediaCmd::Poke => {}
                             }
                         }
+                    };
+                    if let Some(c) = first_cmd {
+                        run_cmd(c);
+                        while let Ok(c) = rx.try_recv() {
+                            run_cmd(c);
+                        }
+                    }
+
+                    if did_cmd {
+                        thread::sleep(Duration::from_millis(45));
                     }
 
                     let next = read_snapshot(m, &mut last_art_key, &mut last_art_path, &mut last_accent);
@@ -98,7 +177,6 @@ impl MediaService {
                         *guard = next;
                     }
                 }
-                thread::sleep(Duration::from_millis(350));
             }
             #[allow(unreachable_code)]
             unsafe {
@@ -116,87 +194,83 @@ impl MediaService {
     pub fn send(&self, cmd: MediaCmd) {
         let _ = self.tx.send(cmd);
     }
+
+    pub fn poke(&self) {
+        let _ = self.tx.send(MediaCmd::Poke);
+    }
 }
 
-fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+fn pick_session(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
     if let Ok(cur) = mgr.GetCurrentSession() {
-        let playing = cur
-            .GetPlaybackInfo()
-            .ok()
-            .and_then(|pi| pi.PlaybackStatus().ok())
-            .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-            .unwrap_or(false);
-        if playing {
-            return Some(cur);
-        }
-        // Fallback: if another session is actively playing, prefer it
-        if let Ok(list) = mgr.GetSessions() {
-            if let Ok(n) = list.Size() {
-                for i in 0..n {
-                    if let Ok(s) = list.GetAt(i) {
-                        let is_p = s
-                            .GetPlaybackInfo()
-                            .ok()
-                            .and_then(|pi| pi.PlaybackStatus().ok())
-                            .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                            .unwrap_or(false);
-                        if is_p {
-                            return Some(s);
-                        }
+        return Some(cur);
+    }
+    let list = mgr.GetSessions().ok()?;
+    let count = list.Size().ok()?;
+    for i in 0..count {
+        if let Ok(s) = list.GetAt(i) {
+            if let Ok(pi) = s.GetPlaybackInfo() {
+                if let Ok(st) = pi.PlaybackStatus() {
+                    if st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
+                        return Some(s);
                     }
                 }
             }
         }
-        return Some(cur);
     }
-    None
+    if count > 0 { list.GetAt(0).ok() } else { None }
 }
 
 fn prettify_app(aumid: &str) -> String {
     let low = aumid.to_ascii_lowercase();
-    if low.contains("spotify") { return "Spotify".into(); }
-    if low.contains("apple") || low.contains("music") && low.contains("zune") { return "Apple Music".into(); }
-    if low.contains("chrome") { return "Chrome".into(); }
-    if low.contains("msedge") || low.contains("edge") { return "Edge".into(); }
-    if low.contains("firefox") { return "Firefox".into(); }
-    if low.contains("brave") { return "Brave".into(); }
-    if low.contains("vlc") { return "VLC".into(); }
-    if low.contains("tidal") { return "TIDAL".into(); }
-    if low.contains("deezer") { return "Deezer".into(); }
-    if low.contains("discord") { return "Discord".into(); }
-    let base = aumid.rsplit(['\\', '/']).next().unwrap_or(aumid);
-    base.split(['!', '.']).next().unwrap_or("Media").to_string()
+    if low.contains("spotify") { "Spotify".into() }
+    else if low.contains("chrome") { "Chrome".into() }
+    else if low.contains("msedge") || low.contains("edge") { "Edge".into() }
+    else if low.contains("firefox") { "Firefox".into() }
+    else if low.contains("applemusic") || low.contains("itunes") { "Apple Music".into() }
+    else if low.contains("vlc") { "VLC".into() }
+    else if low.contains("foobar") { "foobar2000".into() }
+    else if low.contains("tidal") { "TIDAL".into() }
+    else if low.contains("zune") || low.contains("mediaplayer") { "Media Player".into() }
+    else {
+        let base = aumid.split('!').next().unwrap_or(aumid);
+        let stem = base.trim_end_matches(".exe").trim_end_matches(".EXE");
+        let last = stem.rsplit('.').next().unwrap_or(stem);
+        if last.is_empty() { "Media".into() } else { last.into() }
+    }
 }
 
 fn dominant_accent_from_bytes(bytes: &[u8]) -> u32 {
     let Ok(img) = image::load_from_memory(bytes) else {
         return 0x00B7C3;
     };
-    let small = img.thumbnail(32, 32).to_rgb8();
+    let small = img.resize_exact(16, 16, image::imageops::FilterType::Triangle).to_rgba8();
     let mut best_score = -1.0f32;
     let mut best_rgb = 0x00B7C3u32;
-    let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
-
+    let mut sr = 0u64;
+    let mut sg = 0u64;
+    let mut sb = 0u64;
+    let mut cnt = 0u64;
     for px in small.pixels() {
         let (r, g, b) = (px[0] as f32, px[1] as f32, px[2] as f32);
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let sat = if mx > 1.0 { (mx - mn) / mx } else { 0.0 };
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
         sr += px[0] as u64;
         sg += px[1] as u64;
         sb += px[2] as u64;
         cnt += 1;
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        let sat = if max > 1.0 { (max - min) / max } else { 0.0 };
-        let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-        // Prefer crisp vibrant mid-bright hues that pop beautifully on dark obsidian islands
-        if lum > 0.22 && lum < 0.88 && sat > 0.28 {
-            let score = sat * (1.0 - (lum - 0.56).abs());
+        if lum > 0.22 && lum < 0.85 {
+            let score = sat * (1.0 - (lum - 0.55).abs());
             if score > best_score {
                 best_score = score;
                 best_rgb = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
             }
         }
     }
-    if best_score > 0.0 {
+    if best_score > 0.18 {
         best_rgb
     } else if cnt > 0 {
         (((sr / cnt) as u32) << 16) | (((sg / cnt) as u32) << 8) | ((sb / cnt) as u32)
@@ -292,6 +366,7 @@ fn read_snapshot(
         app_name: prettify_app(&app_id),
         position_secs: pos_s,
         duration_secs: dur_s,
+        timeline_anchor: Instant::now(),
         art_path: last_art_path.clone(),
         accent_rgb: *last_accent,
     }

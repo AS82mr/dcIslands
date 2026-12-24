@@ -177,6 +177,9 @@ pub struct DcIslandRig {
     pub pill_reveal: Motion,
     pub orb_hover: Motion,
     pub vol_fill: Motion,
+    pub bright_fill: Motion,
+    pub kbd_fill: Motion,
+    pub play_morph: Motion,
 
     pub tab_index: Motion,
     pub tab_fade: Motion,
@@ -205,6 +208,9 @@ impl DcIslandRig {
             pill_reveal: Motion::at(SpringSpec::new(34.0, 0.80), 1.0),
             orb_hover: Motion::at(SpringSpec::new(34.0, 0.74), 0.0),
             vol_fill: Motion::at(SpringSpec::new(34.0, 0.86), 0.5),
+            bright_fill: Motion::at(SpringSpec::new(28.0, 0.84), 0.7),
+            kbd_fill: Motion::at(SpringSpec::new(28.0, 0.84), 0.0),
+            play_morph: Motion::at(SpringSpec::new(22.0, 0.78), 0.0),
             tab_index: Motion::at(SpringSpec::new(34.0, 0.80), 0.0),
             tab_fade: Motion::at(SpringSpec::new(36.0, 0.94), 1.0),
             tab_dir: 1.0,
@@ -295,6 +301,9 @@ impl DcIslandRig {
             || self.pill_reveal.is_moving()
             || self.orb_hover.is_moving()
             || self.vol_fill.is_moving()
+            || self.bright_fill.is_moving()
+            || self.kbd_fill.is_moving()
+            || self.play_morph.is_moving()
             || self.tab_index.is_moving()
             || self.tab_fade.is_moving()
             || self.top_style_idx.is_moving()

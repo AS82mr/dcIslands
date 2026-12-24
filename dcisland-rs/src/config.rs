@@ -76,12 +76,18 @@ pub struct Config {
     pub float_y: i32,
     pub auto_hide_idle: bool,
     pub auto_hide_invisible: bool,
+    #[serde(default)]
+    pub expand_on_hover: bool,
     pub pinned_open: bool,
 
     #[serde(default = "default_true")]
     pub show_media: bool,
     #[serde(default = "default_true")]
     pub show_volume_hud: bool,
+    #[serde(default = "default_true")]
+    pub show_brightness_hud: bool,
+    #[serde(default = "default_true")]
+    pub show_kbd_hud: bool,
     #[serde(default = "default_true")]
     pub show_notifications: bool,
 
@@ -118,9 +124,12 @@ impl Default for Config {
             float_y: -999999,
             auto_hide_idle: false,
             auto_hide_invisible: false,
+            expand_on_hover: false,
             pinned_open: false,
             show_media: true,
             show_volume_hud: true,
+            show_brightness_hud: true,
+            show_kbd_hud: true,
             show_notifications: true,
             sync_rustyfiles_theme: false,
             sync_rustyfiles_font: false,

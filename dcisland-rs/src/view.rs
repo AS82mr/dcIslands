@@ -7,8 +7,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::audio::{AudioService, AudioState};
+use crate::brightness::{BrightnessService, BrightnessState};
 use crate::config::{self, Config, DockMode, TopStyle};
 use crate::hub::{AddonHub, ConnectedAddon};
+use crate::kbd_backlight::{KbdBacklightService, KbdBacklightState};
 use crate::media::{MediaCmd, MediaService, MediaSnapshot};
 use crate::notifications::{NotificationWatcher, ToastItem, now_secs};
 use crate::spring::{DcIslandRig, MotionPreset};
@@ -38,6 +40,8 @@ pub enum ActiveSlider {
     Opacity,
     Sheen,
     Volume,
+    Brightness,
+    MediaSeek,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +49,18 @@ enum PillState {
     Idle,
     Music,
     Volume,
+    Brightness,
+    KbdBacklight,
     Notif,
     Expanded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudKind {
+    None,
+    Volume,
+    Brightness,
+    KbdBacklight,
 }
 
 fn vec_icon(name: IconName, sz: f32, color: Hsla) -> AnyElement {
@@ -197,13 +211,24 @@ pub struct DcIslandView {
 
     media_svc: Arc<MediaService>,
     audio_svc: Arc<AudioService>,
+    bright_svc: Arc<BrightnessService>,
+    kbd_svc: Arc<KbdBacklightService>,
     notif_svc: Arc<NotificationWatcher>,
     pub hub: Arc<AddonHub>,
 
     media: MediaSnapshot,
+    optimistic_play_until: Instant,
+    media_seek_frac: Option<f32>,
     audio: AudioState,
     prev_audio: AudioState,
     vol_hud_until: Instant,
+    brightness: BrightnessState,
+    prev_brightness: BrightnessState,
+    bright_hud_until: Instant,
+    kbd: KbdBacklightState,
+    prev_kbd: KbdBacklightState,
+    kbd_hud_until: Instant,
+    last_hud_kind: HudKind,
     active_notif: Option<ToastItem>,
     notif_until: Instant,
     notifs: Vec<ToastItem>,
@@ -230,6 +255,8 @@ impl DcIslandView {
         start_expanded: bool,
         media_svc: Arc<MediaService>,
         audio_svc: Arc<AudioService>,
+        bright_svc: Arc<BrightnessService>,
+        kbd_svc: Arc<KbdBacklightService>,
         notif_svc: Arc<NotificationWatcher>,
         hub: Arc<AddonHub>,
         window: &mut Window,
@@ -241,6 +268,8 @@ impl DcIslandView {
         Self::apply_kit_theme(palette.dark, Some(window), cx);
 
         let initial_audio = audio_svc.state();
+        let initial_bright = bright_svc.state();
+        let initial_kbd = kbd_svc.state();
         let top_is_notch = cfg.top_look() == TopStyle::Notch;
         let (init_w, init_h, init_y, init_r) = if start_expanded || cfg.pinned_open {
             (452.0, 396.0, if top_is_notch { 0.0 } else { 10.0 }, 26.0)
@@ -249,6 +278,15 @@ impl DcIslandView {
         };
 
         let mut rig = DcIslandRig::new(init_w, init_h, init_y, init_r, start_expanded || cfg.pinned_open);
+        if initial_audio.available {
+            rig.vol_fill.set_target(if initial_audio.muted { 0.0 } else { initial_audio.volume }, rig.now(), false);
+        }
+        if initial_bright.available {
+            rig.bright_fill.set_target(initial_bright.level as f32 / 100.0, rig.now(), false);
+        }
+        if initial_kbd.available {
+            rig.kbd_fill.set_target(initial_kbd.level as f32 / 3.0, rig.now(), false);
+        }
         rig.snap_settings(
             if top_is_notch { 1 } else { 0 },
             surface_to_idx(&cfg.glass_style),
@@ -260,6 +298,7 @@ impl DcIslandView {
         );
 
         let open_now = start_expanded || cfg.pinned_open;
+        let past = Instant::now() - Duration::from_secs(10);
         let this = Self {
             hwnd,
             cfg,
@@ -277,12 +316,23 @@ impl DcIslandView {
             rig,
             media_svc,
             audio_svc,
+            bright_svc,
+            kbd_svc,
             notif_svc,
             hub,
             media: MediaSnapshot::default(),
+            optimistic_play_until: past,
+            media_seek_frac: None,
             audio: initial_audio,
             prev_audio: initial_audio,
-            vol_hud_until: Instant::now() - Duration::from_secs(10),
+            vol_hud_until: past,
+            brightness: initial_bright,
+            prev_brightness: initial_bright,
+            bright_hud_until: past,
+            kbd: initial_kbd,
+            prev_kbd: initial_kbd,
+            kbd_hud_until: past,
+            last_hud_kind: HudKind::None,
             active_notif: None,
             notif_until: Instant::now() - Duration::from_secs(10),
             notifs: Vec::new(),
@@ -348,8 +398,23 @@ impl DcIslandView {
         if self.cfg.show_notifications && self.active_notif.is_some() && now < self.notif_until {
             return PillState::Notif;
         }
-        if self.cfg.show_volume_hud && now < self.vol_hud_until {
+        let vol_on = self.cfg.show_volume_hud && now < self.vol_hud_until;
+        let bri_on = self.cfg.show_brightness_hud && now < self.bright_hud_until;
+        let kbd_on = self.cfg.show_kbd_hud && now < self.kbd_hud_until;
+        match self.last_hud_kind {
+            HudKind::Brightness if bri_on => return PillState::Brightness,
+            HudKind::KbdBacklight if kbd_on => return PillState::KbdBacklight,
+            HudKind::Volume if vol_on => return PillState::Volume,
+            _ => {}
+        }
+        if vol_on {
             return PillState::Volume;
+        }
+        if bri_on {
+            return PillState::Brightness;
+        }
+        if kbd_on {
+            return PillState::KbdBacklight;
         }
         if self.cfg.show_media && self.media.has_media {
             return PillState::Music;
@@ -364,7 +429,7 @@ impl DcIslandView {
         match state {
             PillState::Expanded => (452.0, 396.0, if notch { 0.0 } else { 10.0 }, 26.0),
             PillState::Notif => (382.0, 78.0, y_base, 22.0),
-            PillState::Volume => (264.0, 40.0, y_base, 20.0),
+            PillState::Volume | PillState::Brightness | PillState::KbdBacklight => (264.0, 40.0, y_base, 20.0),
             PillState::Music => (258.0, 38.0, y_base, 19.0),
             PillState::Idle => match dock {
                 DockMode::Left | DockMode::Right => (30.0, 96.0, 0.0, 15.0),
@@ -411,25 +476,75 @@ impl DcIslandView {
             changed = true;
         }
 
-        // Media snapshot
-        let m = self.media_svc.snapshot();
+        // Media snapshot (respect brief optimistic window after clicking Play/Pause!)
+        let mut m = self.media_svc.snapshot();
+        if Instant::now() < self.optimistic_play_until && m.has_media && m.title == self.media.title {
+            m.is_playing = self.media.is_playing;
+        }
         if m != self.media {
+            let play_target = if m.has_media && m.is_playing { 1.0 } else { 0.0 };
+            self.rig.play_morph.set_target(play_target, self.rig.now(), self.motion_preset() != MotionPreset::Reduced);
             self.media = m;
             changed = true;
         }
 
         // Audio master volume change detection -> instant Volume HUD bloom!
         let a = self.audio_svc.state();
-        if a.available && self.prev_audio.available {
-            if (a.volume - self.prev_audio.volume).abs() > 0.008 || a.muted != self.prev_audio.muted {
+        if a.available {
+            let vol_tgt = if a.muted { 0.0 } else { a.volume };
+            if !self.prev_audio.available {
+                // First real reading: snap slider silently without popping HUD on startup!
+                self.rig.vol_fill.set_target(vol_tgt, self.rig.now(), false);
+                changed = true;
+            } else if (a.volume - self.prev_audio.volume).abs() > 0.008 || a.muted != self.prev_audio.muted {
                 self.vol_hud_until = Instant::now() + Duration::from_millis(2000);
-                let now = self.rig.now();
-                self.rig.vol_fill.set_target(if a.muted { 0.0 } else { a.volume }, now, self.motion_preset() != MotionPreset::Reduced);
+                self.last_hud_kind = HudKind::Volume;
+                self.rig.vol_fill.set_target(vol_tgt, self.rig.now(), self.motion_preset() != MotionPreset::Reduced);
                 changed = true;
             }
         }
         self.prev_audio = a;
         self.audio = a;
+
+        // ASUS HID Fn display-brightness poke -> instant WMI re-sample!
+        if self.kbd_svc.take_external_brightness_event() {
+            self.bright_svc.poke();
+        }
+
+        // Display brightness change detection -> instant Brightness HUD!
+        let b = self.brightness_svc_state();
+        if b.available {
+            let b_tgt = b.level as f32 / 100.0;
+            if !self.prev_brightness.available {
+                self.rig.bright_fill.set_target(b_tgt, self.rig.now(), false);
+                changed = true;
+            } else if b.level != self.prev_brightness.level {
+                self.bright_hud_until = Instant::now() + Duration::from_millis(2000);
+                self.last_hud_kind = HudKind::Brightness;
+                self.rig.bright_fill.set_target(b_tgt, self.rig.now(), self.motion_preset() != MotionPreset::Reduced);
+                changed = true;
+            }
+        }
+        self.prev_brightness = b;
+        self.brightness = b;
+
+        // Keyboard backlight change detection -> instant Kbd Backlight HUD!
+        let k = self.kbd_svc.state();
+        let k_evt = self.kbd_svc.take_kbd_event();
+        if k.available {
+            let k_tgt = k.level as f32 / 3.0;
+            if !self.prev_kbd.available {
+                self.rig.kbd_fill.set_target(k_tgt, self.rig.now(), false);
+                changed = true;
+            } else if k_evt || k.level != self.prev_kbd.level {
+                self.kbd_hud_until = Instant::now() + Duration::from_millis(1800);
+                self.last_hud_kind = HudKind::KbdBacklight;
+                self.rig.kbd_fill.set_target(k_tgt, self.rig.now(), self.motion_preset() != MotionPreset::Reduced);
+                changed = true;
+            }
+        }
+        self.prev_kbd = k;
+        self.kbd = k;
 
         // Windows Toast Notifications (winsqlite3.dll) + Addon Hub Notifications
         if self.notifs.is_empty() {
@@ -545,6 +660,10 @@ impl DcIslandView {
         cx.notify();
     }
 
+    fn brightness_svc_state(&self) -> BrightnessState {
+        self.bright_svc.state()
+    }
+
     pub fn update_slider_from_cursor(&mut self, cx_px: i32, win_l: i32, win_r: i32, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sl) = self.active_slider else { return };
         let sc = scale.max(0.5);
@@ -554,8 +673,11 @@ impl DcIslandView {
             DockMode::Right => (win_r as f32 / sc) - 10.0 - panel_w,
             _ => ((win_l + win_r) as f32 * 0.5 / sc) - panel_w * 0.5,
         };
-        let track_l = panel_l + 32.0;
-        let track_w = panel_w - 64.0;
+        let (track_l, track_w) = match sl {
+            ActiveSlider::Volume | ActiveSlider::Brightness => (panel_l + 50.0, panel_w - 118.0),
+            ActiveSlider::MediaSeek => (panel_l + 62.0, panel_w - 124.0),
+            _ => (panel_l + 32.0, panel_w - 64.0),
+        };
         let frac = ((cx_px as f32 / sc - track_l) / track_w).clamp(0.0, 1.0);
         match sl {
             ActiveSlider::Opacity => {
@@ -572,6 +694,19 @@ impl DcIslandView {
                 self.audio_svc.set_volume(frac);
                 self.rig.vol_fill.set_target(frac, self.rig.now(), false);
                 self.vol_hud_until = Instant::now() + Duration::from_millis(1200);
+                self.last_hud_kind = HudKind::Volume;
+                cx.notify();
+            }
+            ActiveSlider::Brightness => {
+                let lv = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                self.bright_svc.set_level(lv);
+                self.rig.bright_fill.set_target(frac, self.rig.now(), false);
+                self.bright_hud_until = Instant::now() + Duration::from_millis(1200);
+                self.last_hud_kind = HudKind::Brightness;
+                cx.notify();
+            }
+            ActiveSlider::MediaSeek => {
+                self.media_seek_frac = Some(frac);
                 cx.notify();
             }
         }
@@ -579,8 +714,21 @@ impl DcIslandView {
 
     pub fn finish_slider(&mut self, cx: &mut Context<Self>) {
         if let Some(sl) = self.active_slider.take() {
-            if matches!(sl, ActiveSlider::Opacity | ActiveSlider::Sheen) {
-                config::save(&self.cfg);
+            match sl {
+                ActiveSlider::Opacity | ActiveSlider::Sheen => {
+                    config::save(&self.cfg);
+                }
+                ActiveSlider::MediaSeek => {
+                    if let Some(f) = self.media_seek_frac.take() {
+                        if self.media.duration_secs > 0.5 {
+                            let target = (f as f64) * self.media.duration_secs;
+                            self.media.position_secs = target;
+                            self.media.timeline_anchor = Instant::now();
+                            self.media_svc.send(MediaCmd::Seek(target));
+                        }
+                    }
+                }
+                _ => {}
             }
             cx.notify();
         }
@@ -685,19 +833,17 @@ impl DcIslandView {
             .map(|act| (act.badge.clone(), act.accent_rgb))
     }
 
-    fn render_equalizer(&self, color: Hsla, playing: bool, now: f64) -> Div {
+    fn render_equalizer(&self, color: Hsla, play_t: f32, now: f64) -> Div {
+        let amp = play_t.clamp(0.0, 1.0);
         div()
             .flex()
             .items_center()
             .gap(px(2.0))
             .h(px(14.0))
             .children((0..4).map(|i| {
-                let phase = now * 7.2 + (i as f64) * 1.45;
-                let h = if playing {
-                    4.0 + ((phase.sin() * 0.5 + 0.5) as f32) * 9.5
-                } else {
-                    4.0
-                };
+                let phase = now * 7.4 + (i as f64) * 1.45;
+                let wave = (phase.sin() * 0.5 + 0.5) as f32;
+                let h = 4.0 + amp * wave * 9.5;
                 div().w(px(2.4)).h(px(h)).rounded(px(99.0)).bg(color)
             }))
     }
@@ -845,38 +991,59 @@ impl DcIslandView {
             )
     }
 
-    fn render_now_playing_tab(&self, now: f64, cx: &mut Context<Self>) -> AnyElement {
+    fn render_now_playing_tab(&self, now: f64, play_t: f32, vol_t: f32, bri_t: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
         let m = &self.media;
+        let now_inst = Instant::now();
         let med_col = if m.has_media { rgba_u(m.accent_rgb, 1.0) } else { p.accent };
-        let vol_frac = if self.audio.muted { 0.0 } else { self.audio.volume };
-        let vol_pct = (vol_frac * 100.0).round() as u32;
-        let hg = self.addons.iter().find(|a| a.id == "hypergit").cloned();
+        let live_pos = m.live_position_secs(now_inst);
+        let prog_frac = self.media_seek_frac.unwrap_or_else(|| m.live_progress(now_inst)).clamp(0.0, 1.0);
+        let disp_pos = if let Some(sf) = self.media_seek_frac {
+            (sf as f64) * m.duration_secs
+        } else {
+            live_pos
+        };
+        let vol_pct = (vol_t * 100.0).round() as u32;
+        let bri_pct = (bri_t * 100.0).round() as u32;
+        let art_sz = if m.has_media { 52.0 + 6.0 * play_t } else { 54.0 };
+        let art_op = if m.has_media { 0.78 + 0.22 * play_t } else { 1.0 };
 
         div()
+            .id("media-scroll")
             .flex_1()
             .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .p(px(12.0))
-            // Hero Media Card (1:1 iOS Dynamic Island)
+            // Hero Media Card (pure audio player — zero unrelated addon redirects!)
             .child(
                 div()
-                    .p(px(12.0))
+                    .p(px(11.0))
                     .rounded(px(18.0))
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
-                            .child(self.render_art(62.0, 14.0, if m.has_media { m.accent_rgb } else { p.accent_u }))
+                            .gap(px(11.0))
+                            .child(
+                                div()
+                                    .w(px(58.0))
+                                    .h(px(58.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(art_op)
+                                    .child(self.render_art(art_sz, 13.0, if m.has_media { m.accent_rgb } else { p.accent_u })),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -892,17 +1059,17 @@ impl DcIslandView {
                                             .gap(px(6.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.2))
+                                                    .text_size(px(13.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.text)
                                                     .truncate()
                                                     .child(if m.has_media { m.title.clone() } else { "Nothing Playing".into() }),
                                             )
-                                            .child(self.render_equalizer(med_col, m.has_media && m.is_playing, now)),
+                                            .child(self.render_equalizer(med_col, play_t, now)),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.8))
                                             .text_color(p.text_dim)
                                             .truncate()
                                             .child(if m.has_media {
@@ -927,25 +1094,40 @@ impl DcIslandView {
                                     }),
                             ),
                     )
-                    // Progress bar
+                    // Interactive Seek Bar (smooth 240 Hz live extrapolation + click/drag seek!)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().text_size(px(9.6)).text_color(p.text_muted).w(px(30.0)).child(fmt_time(m.position_secs)))
+                            .child(div().text_size(px(9.4)).text_color(p.text_muted).w(px(30.0)).child(fmt_time(disp_pos)))
                             .child(
                                 div()
+                                    .id("med-seek-track")
                                     .flex_1()
-                                    .h(px(4.5))
-                                    .rounded(px(99.0))
-                                    .bg(p.surface_active)
-                                    .overflow_hidden()
-                                    .child(div().h_full().w(relative(m.progress())).rounded(px(99.0)).bg(med_col)),
+                                    .h(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if this.media.has_media && this.media.duration_secs > 0.5 {
+                                            this.active_slider = Some(ActiveSlider::MediaSeek);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(if self.active_slider == Some(ActiveSlider::MediaSeek) { 6.5 } else { 4.5 }))
+                                            .rounded(px(99.0))
+                                            .bg(p.surface_active)
+                                            .overflow_hidden()
+                                            .child(div().h_full().w(relative(prog_frac)).rounded(px(99.0)).bg(med_col)),
+                                    ),
                             )
-                            .child(div().text_size(px(9.6)).text_color(p.text_muted).w(px(30.0)).text_right().child(fmt_time(m.duration_secs))),
+                            .child(div().text_size(px(9.4)).text_color(p.text_muted).w(px(30.0)).text_right().child(fmt_time(m.duration_secs))),
                     )
-                    // Transport controls
+                    // Transport controls (optimistic Play/Pause + zero-latency channel!)
                     .child(
                         div()
                             .flex()
@@ -958,8 +1140,8 @@ impl DcIslandView {
                             .child(
                                 div()
                                     .id("med-play")
-                                    .w(px(40.0))
-                                    .h(px(40.0))
+                                    .w(px(38.0))
+                                    .h(px(38.0))
                                     .rounded(px(99.0))
                                     .bg(med_col)
                                     .flex()
@@ -967,12 +1149,25 @@ impl DcIslandView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.opacity(0.9))
-                                    .on_click(cx.listener(|this, _, _, _| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.media.has_media {
+                                            let next_play = !this.media.is_playing;
+                                            this.media.is_playing = next_play;
+                                            this.media.position_secs = this.media.live_position_secs(Instant::now());
+                                            this.media.timeline_anchor = Instant::now();
+                                            this.optimistic_play_until = Instant::now() + Duration::from_millis(450);
+                                            this.rig.play_morph.set_target(
+                                                if next_play { 1.0 } else { 0.0 },
+                                                this.rig.now(),
+                                                this.motion_preset() != MotionPreset::Reduced,
+                                            );
+                                            cx.notify();
+                                        }
                                         this.media_svc.send(MediaCmd::TogglePlayPause);
                                     }))
                                     .child(vec_icon(
                                         if m.is_playing { IconName::Pause } else { IconName::Play },
-                                        18.0,
+                                        17.0,
                                         rgb(0x070E14).into(),
                                     )),
                             )
@@ -985,7 +1180,7 @@ impl DcIslandView {
             .child(
                 div()
                     .px(px(12.0))
-                    .py(px(10.0))
+                    .py(px(8.0))
                     .rounded(px(14.0))
                     .bg(p.surface)
                     .border_1()
@@ -996,6 +1191,7 @@ impl DcIslandView {
                     .child(self.icon_btn("vol-mute", if self.audio.muted { IconName::VolumeX } else { IconName::Volume2 }, 14.0, if self.audio.muted { p.danger } else { p.text_dim }, cx.listener(|this, _, _, cx| {
                         this.audio_svc.toggle_mute();
                         this.vol_hud_until = Instant::now() + Duration::from_millis(1600);
+                        this.last_hud_kind = HudKind::Volume;
                         cx.notify();
                     })))
                     .child(
@@ -1011,78 +1207,103 @@ impl DcIslandView {
                                 this.active_slider = Some(ActiveSlider::Volume);
                                 cx.notify();
                             }))
-                            .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(vol_frac)).rounded(px(99.0)).bg(if self.audio.muted { p.danger } else { p.accent })))
-                            .child(render_crystal_thumb(p, 326.0, vol_frac, self.active_slider == Some(ActiveSlider::Volume))),
+                            .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(vol_t)).rounded(px(99.0)).bg(if self.audio.muted { p.danger } else { p.accent })))
+                            .child(render_crystal_thumb(p, 332.0, vol_t, self.active_slider == Some(ActiveSlider::Volume))),
                     )
-                    .child(div().w(px(34.0)).text_right().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_dim).child(if self.audio.muted { "Mute".into() } else { format!("{vol_pct}%") })),
+                    .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_dim).child(if self.audio.muted { "Mute".into() } else { format!("{vol_pct}%") })),
             )
-            // Live Connected Addon Strip (HyperGit!)
-            .when_some(hg, |el, addon| {
-                let connected = addon.connected;
-                let act = addon.activity.clone();
-                let addon_click = addon.clone();
+            // Display Brightness Slider Card (WMI / DDC-CI)
+            .when(self.brightness.available, |el| {
+                let amber: Hsla = rgb(0xFBBF24).into();
                 el.child(
                     div()
-                        .id("np-hypergit")
                         .px(px(12.0))
-                        .py(px(9.0))
+                        .py(px(8.0))
                         .rounded(px(14.0))
                         .bg(p.surface)
                         .border_1()
-                        .border_color(if connected { rgba_u(addon.accent_rgb, 0.55) } else { p.border })
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(div().w(px(24.0)).h(px(24.0)).flex().items_center().justify_center().child(vec_icon(IconName::Sun, 14.5, amber)))
+                        .child(
+                            div()
+                                .id("bri-track")
+                                .flex_1()
+                                .h(px(22.0))
+                                .flex()
+                                .items_center()
+                                .relative()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    this.active_slider = Some(ActiveSlider::Brightness);
+                                    cx.notify();
+                                }))
+                                .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(bri_t)).rounded(px(99.0)).bg(amber)))
+                                .child(render_crystal_thumb(p, 332.0, bri_t, self.active_slider == Some(ActiveSlider::Brightness))),
+                        )
+                        .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_dim).child(format!("{bri_pct}%"))),
+                )
+            })
+            // Keyboard Backlight 4-step Segmented Control (ASUS HID)
+            .when(self.kbd.available, |el| {
+                let cur_lv = self.kbd.level.min(3);
+                el.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(14.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.surface_hover))
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.hub.launch_addon(&addon_click);
-                        }))
+                        .gap(px(10.0))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(99.0)).bg(if connected { p.ok } else { p.text_muted }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(div().text_size(px(11.4)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(act.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| "HyperGit".into())))
-                                                .when_some(act.as_ref().filter(|a| !a.badge.is_empty()), |r, a| {
-                                                    r.child(div().px(px(5.0)).rounded(px(5.0)).bg(rgba_u(a.accent_rgb, 0.24)).text_color(rgb(a.accent_rgb)).text_size(px(9.2)).font_weight(FontWeight::BOLD).child(a.badge.clone()))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(9.8))
-                                                .text_color(p.text_muted)
-                                                .truncate()
-                                                .child(act.as_ref().map(|a| a.subtitle.clone()).unwrap_or_else(|| if connected { "Connected to dcIsland".into() } else { "Click to launch HyperGit".into() })),
-                                        ),
-                                ),
+                                .child(vec_icon(IconName::Keyboard, 14.5, if cur_lv > 0 { p.accent } else { p.text_muted }))
+                                .child(div().text_size(px(10.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).child("Keyboard Light")),
                         )
                         .child(
                             div()
-                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(10.2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.accent)
-                                .child("Open")
-                                .child(vec_icon(IconName::ExternalLink, 11.0, p.accent)),
+                                .gap(px(3.0))
+                                .p(px(2.5))
+                                .rounded(px(9.0))
+                                .bg(p.input_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .children([(0u8, "Off"), (1u8, "Low"), (2u8, "Med"), (3u8, "High")].into_iter().map(|(lv, lbl)| {
+                                    let active = cur_lv == lv;
+                                    div()
+                                        .id(ElementId::Name(format!("kbd-lv-{lv}").into()))
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.5))
+                                        .bg(if active { p.accent_soft } else { Hsla::from(rgba(0)) })
+                                        .border_1()
+                                        .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                        .text_size(px(9.8))
+                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                        .text_color(if active { p.accent } else { p.text_dim })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.kbd_svc.set_level(lv);
+                                            this.kbd.level = lv;
+                                            this.prev_kbd.level = lv;
+                                            this.rig.kbd_fill.set_target(lv as f32 / 3.0, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
+                                            this.kbd_hud_until = Instant::now() + Duration::from_millis(1600);
+                                            this.last_hud_kind = HudKind::KbdBacklight;
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                })),
                         ),
                 )
             })
@@ -1310,6 +1531,21 @@ impl DcIslandView {
         }));
         let t_vol = self.setting_toggle("set-vol", "Show system volume HUD", Some("Live pill when volume or mute changes"), self.cfg.show_volume_hud, preset, now, cx.listener(|this, _, _, cx| {
             this.cfg.show_volume_hud = !this.cfg.show_volume_hud;
+            config::save(&this.cfg);
+            cx.notify();
+        }));
+        let t_bri = self.setting_toggle("set-bri", "Show display brightness HUD", Some("Live pill when screen brightness changes"), self.cfg.show_brightness_hud, preset, now, cx.listener(|this, _, _, cx| {
+            this.cfg.show_brightness_hud = !this.cfg.show_brightness_hud;
+            config::save(&this.cfg);
+            cx.notify();
+        }));
+        let t_kbd = self.setting_toggle("set-kbd", "Show keyboard backlight HUD", Some("Live pill when keyboard light steps"), self.cfg.show_kbd_hud, preset, now, cx.listener(|this, _, _, cx| {
+            this.cfg.show_kbd_hud = !this.cfg.show_kbd_hud;
+            config::save(&this.cfg);
+            cx.notify();
+        }));
+        let t_hover = self.setting_toggle("set-hover", "Expand on hover", Some("Open automatically on hover (off = click required)"), self.cfg.expand_on_hover, preset, now, cx.listener(|this, _, _, cx| {
+            this.cfg.expand_on_hover = !this.cfg.expand_on_hover;
             config::save(&this.cfg);
             cx.notify();
         }));
@@ -1565,8 +1801,11 @@ impl DcIslandView {
                             .flex_col()
                             .gap(px(2.0))
                             .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).mb(px(3.0)).child("FEATURES & BEHAVIOR"))
+                            .child(t_hover)
                             .child(t_media)
                             .child(t_vol)
+                            .child(t_bri)
+                            .child(t_kbd)
                             .child(t_notif)
                             .child(t_hide)
                             .when(hide_sub_t > 0.02, |el| {
@@ -1701,6 +1940,8 @@ impl Render for DcIslandView {
         let tab_vel = self.rig.tab_index.remaining_delta(now).min(1.0);
         let tab_fade = self.rig.tab_fade.sample(now).clamp(0.0, 1.0);
         let vol_t = self.rig.vol_fill.sample(now).clamp(0.0, 1.0);
+        let bri_t = self.rig.bright_fill.sample(now).clamp(0.0, 1.0);
+        let play_t = self.rig.play_morph.sample(now).clamp(0.0, 1.0);
 
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width).max(400.0);
@@ -1886,11 +2127,35 @@ impl Render for DcIslandView {
                                     .child(div().flex_1().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF2A)).overflow_hidden().child(div().h_full().w(relative(vol_t)).rounded(px(99.0)).bg(bar_col)))
                                     .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(if self.audio.muted { "Mute".into() } else { format!("{pct}%") }))
                             })
+                            .when(ps == PillState::Brightness, |c| {
+                                let pct = (bri_t * 100.0).round() as u32;
+                                let amber: Hsla = rgb(0xFBBF24).into();
+                                c.child(vec_icon(IconName::Sun, 14.0, amber))
+                                    .child(div().flex_1().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF2A)).overflow_hidden().child(div().h_full().w(relative(bri_t)).rounded(px(99.0)).bg(amber)))
+                                    .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(format!("{pct}%")))
+                            })
+                            .when(ps == PillState::KbdBacklight, |c| {
+                                let lv = self.kbd.level.min(3);
+                                let lbl = match lv { 0 => "Off", 1 => "Low", 2 => "Med", _ => "High" };
+                                let lit: Hsla = rgb(0x38BDF8).into();
+                                c.child(vec_icon(IconName::Keyboard, 14.0, if lv > 0 { lit } else { rgba(0xFFFFFF88).into() }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .children((1u8..=3u8).map(|seg| {
+                                                div().flex_1().h(px(5.0)).rounded(px(99.0)).bg(if lv >= seg { lit } else { rgba(0xFFFFFF2A).into() })
+                                            })),
+                                    )
+                                    .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(lbl))
+                            })
                             .when(ps == PillState::Music, |c| {
                                 let accent_c = rgba_u(self.media.accent_rgb, 1.0);
                                 c.child(self.render_art(22.0, 6.0, self.media.accent_rgb))
                                     .child(div().flex_1().min_w_0().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0xFFFFFF)).truncate().child(self.media.title.clone()))
-                                    .child(self.render_equalizer(accent_c, self.media.is_playing, now))
+                                    .child(self.render_equalizer(accent_c, play_t, now))
                             })
                             .when(ps == PillState::Idle && dock == DockMode::Top, |c| {
                                 c.child(
@@ -2040,7 +2305,7 @@ impl Render for DcIslandView {
                                             .flex()
                                             .flex_col()
                                             .child(match self.tab {
-                                                Tab::NowPlaying => self.render_now_playing_tab(now, cx),
+                                                Tab::NowPlaying => self.render_now_playing_tab(now, play_t, vol_t, bri_t, cx),
                                                 Tab::Notifs => self.render_notifs_tab(cx),
                                                 Tab::Addons => self.render_addons_tab(cx),
                                                 Tab::Settings => self.render_settings_tab(cx),
