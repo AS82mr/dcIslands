@@ -20,24 +20,27 @@ pub mod platform {
         HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW,
     };
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_LBUTTON,
     };
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CS_DROPSHADOW, CallNextHookEx, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClientRect,
-        GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, KBDLLHOOKSTRUCT, MSG,
-        PM_REMOVE, PeekMessageW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WS_BORDER, WS_CAPTION,
-        WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        CS_DROPSHADOW, CallNextHookEx, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW,
+        GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, PeekMessageW, SPI_GETWORKAREA,
+        SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY,
+        WM_KEYDOWN, WM_SYSKEYDOWN, WS_BORDER, WS_CAPTION, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{BOOL, PCWSTR, PWSTR};
 
     use crate::config::DockMode;
 
@@ -341,19 +344,29 @@ pub mod platform {
         let _ = worker().send(WinCmd::Move { hwnd, x, y });
     }
 
-    pub fn set_pill_clip_async(hwnd: isize, left_l: f32, top_l: f32, w_l: f32, h_l: f32, radius_l: f32, flat_top: bool, scale: f32) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FlatEdge {
+        None = 0,
+        Top = 1,
+        Left = 2,
+        Right = 3,
+    }
+
+    pub fn set_pill_clip_async(hwnd: isize, left_l: f32, top_l: f32, w_l: f32, h_l: f32, radius_l: f32, flat: FlatEdge, scale: f32) {
         let (il, it, _, _) = client_insets(hwnd);
         let sc = scale.max(0.5);
         let pad = 2;
-        let l = (il as f32 + left_l * sc).round() as i32 - pad;
-        let r = (il as f32 + (left_l + w_l) * sc).round() as i32 + pad;
         let rad = (radius_l * sc).round().max(6.0) as i32;
-        let t = if flat_top {
-            -rad
-        } else {
-            (it as f32 + top_l * sc).round() as i32 - pad
-        };
+        let mut l = (il as f32 + left_l * sc).round() as i32 - pad;
+        let mut r = (il as f32 + (left_l + w_l) * sc).round() as i32 + pad;
+        let mut t = (it as f32 + top_l * sc).round() as i32 - pad;
         let b = (it as f32 + (top_l + h_l) * sc).round() as i32 + pad;
+        match flat {
+            FlatEdge::Top => t = -rad,
+            FlatEdge::Left => l = -rad,
+            FlatEdge::Right => r += rad,
+            FlatEdge::None => {}
+        }
         let _ = worker().send(WinCmd::SetRoundClip { hwnd, left: l, top: t, right: r, bottom: b, radius: rad });
     }
 
@@ -467,6 +480,122 @@ pub mod platform {
                 }
             }
         });
+    }
+
+    /// Focuses an existing desktop window for the notification source app, falling back
+    /// to COM `IApplicationActivationManager::ActivateApplication` for UWP/MSIX apps.
+    pub fn activate_app_for_notification(app_id: &str, app_name: &str) {
+        let aid = app_id.trim().to_string();
+        let aname = app_name.trim().to_string();
+        if aid.is_empty() && aname.is_empty() {
+            return;
+        }
+        thread::spawn(move || unsafe {
+            let mut needles: Vec<String> = Vec::new();
+            let push_needle = |out: &mut Vec<String>, s: &str| {
+                let t = s.trim().to_ascii_lowercase();
+                if t.len() >= 3 && t != "app" && t != "windows" && !out.contains(&t) {
+                    out.push(t);
+                }
+            };
+            push_needle(&mut needles, &aname);
+            if !aid.is_empty() {
+                if let Some(after_bang) = aid.split('!').nth(1) {
+                    push_needle(&mut needles, after_bang);
+                }
+                let base = aid.split('!').next().unwrap_or(&aid);
+                if let Some(stem) = base.rsplit(['.', '\\', '/']).next() {
+                    push_needle(&mut needles, stem.trim_end_matches(".exe"));
+                }
+            }
+            // Extra friendly aliases for common apps
+            let an_low = aname.to_ascii_lowercase();
+            if an_low == "vs code" {
+                needles.push("code.exe".into());
+                needles.push("visual studio code".into());
+            } else if an_low == "edge" {
+                needles.push("msedge".into());
+            }
+
+            if !needles.is_empty() && try_focus_matching_window(&needles) {
+                return;
+            }
+
+            // Fallback: activate packaged UWP/MSIX app via IApplicationActivationManager
+            if !aid.is_empty() && (aid.contains('!') || aid.contains('.')) && !aid.contains('\\') {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+                    &ApplicationActivationManager,
+                    None,
+                    CLSCTX_ALL,
+                ) {
+                    let wide: Vec<u16> = OsStr::new(&aid).encode_wide().chain(Some(0)).collect();
+                    let _ = mgr.ActivateApplication(PCWSTR(wide.as_ptr()), PCWSTR::null(), AO_NONE);
+                }
+                CoUninitialize();
+            }
+        });
+    }
+
+    struct FocusSearch<'a> {
+        needles: &'a [String],
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_focus_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut FocusSearch<'_>);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut tbuf = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, &mut tbuf);
+            if tlen <= 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&tbuf[..tlen as usize]).to_ascii_lowercase();
+            if title == "dcisland" {
+                return BOOL(1);
+            }
+
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut proc_name = String::new();
+            if pid != 0 {
+                if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut pbuf = [0u16; 512];
+                    let mut plen = pbuf.len() as u32;
+                    if QueryFullProcessImageNameW(hp, PROCESS_NAME_WIN32, PWSTR(pbuf.as_mut_ptr()), &mut plen).is_ok() {
+                        let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                        if let Some(exe) = full.rsplit(['\\', '/']).next() {
+                            proc_name = exe.to_ascii_lowercase();
+                        }
+                    }
+                    let _ = CloseHandle(hp);
+                }
+            }
+
+            if ctx.needles.iter().any(|n| proc_name.contains(n) || title.contains(n)) {
+                ctx.found = Some(hwnd);
+                return BOOL(0); // stop
+            }
+            BOOL(1)
+        }
+    }
+
+    unsafe fn try_focus_matching_window(needles: &[String]) -> bool {
+        unsafe {
+            let mut search = FocusSearch { needles, found: None };
+            let _ = EnumWindows(Some(enum_focus_cb), LPARAM(&mut search as *mut _ as isize));
+            if let Some(h) = search.found {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+                return true;
+            }
+            false
+        }
     }
 
     #[allow(dead_code)]

@@ -66,6 +66,7 @@ impl WinSqlite {
 pub struct ToastItem {
     pub id: String,
     pub app: String,
+    pub app_id: String,
     pub title: String,
     pub body: String,
     pub accent_rgb: u32,
@@ -222,6 +223,7 @@ fn read_wpn_toasts(sql: &WinSqlite, src_db: &PathBuf, tmp_dir: &PathBuf) -> Vec<
                     ToastItem {
                         id: format!("win-{id}"),
                         app,
+                        app_id: app_raw,
                         title,
                         body,
                         accent_rgb,

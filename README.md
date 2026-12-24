@@ -17,18 +17,18 @@ Live music playback with smooth seeking and album art, instant shell-hooked **Vo
 
 ## Showcases
 
-### Dynamic Island vs. MacBook Notch, Volume HUD &amp; Live Hub Alerts
-When docked to the top edge, switch anytime between the floating **Dynamic Island** pill (`10px` below the bezel, rounded all around) and a flush **MacBook Notch** (`0px` cutout with a flat top edge). Hardware volume, brightness, and keyboard backlight changes pop smooth pill HUDs right at the top of your screen, alongside expandable alerts from Windows and connected addons.
+### Dynamic Island, MacBook Notch, Vertical Side Snap &amp; Live Alerts
+Switch top-edge style anytime between the floating **Dynamic Island** pill (`10px` below the bezel) and a flush **MacBook Notch** (`0px` top cutout), or drag flush to the **Left** or **Right** edge for a vertical capsule just like HyperGit. Hardware volume, brightness, and keyboard backlight changes pop sleek HUD pills only when triggered — alongside clickable alerts from Windows and connected addons.
 
 <div align="center">
   <img src="assets/island-vs-notch.png" alt="dcIsland floating pill vs MacBook Notch, Volume HUD, and Hub notification" width="96%" />
 </div>
 
-### Live Now Playing, Seeking, Volume, Brightness &amp; Keyboard Backlight
-A dedicated audio and hardware control surface — reads active Windows media sessions (Spotify, YouTube Music, browsers, local players) via SMTC with album artwork, adaptive accent tinting, smooth equalizer scaling on play/pause, extrapolated live timeline with click/drag seeking, **Master Volume**, **Display Brightness** (WMI + DDC/CI fallback), and **Keyboard Backlight** (`Off / Low / Med / High` on supported ASUS HID keyboards).
+### Minimalist OLED Audio Player
+Pure `#000000` **OLED** by default with adaptive per-tab island heights. Transport controls (`⏮ ⏯ ⏭`) sit cleanly above the extrapolated seek bar, with automatic high-contrast accent lifting for monochrome album covers. Hardware Volume, Display Brightness, and Keyboard Backlight pop as transient pill HUDs when adjusted instead of cluttering the player.
 
 <div align="center">
-  <img src="assets/hub-now-playing.png" alt="dcIsland Media tab with Now Playing, Volume, Display Brightness, and Keyboard Backlight" width="760" />
+  <img src="assets/hub-now-playing.png" alt="dcIsland minimalist OLED Media tab with transport controls above seek bar" width="760" />
 </div>
 
 ### Companion Addon Hub &amp; Settings
@@ -42,7 +42,9 @@ Companion addons register themselves cleanly in the dedicated **Addons** tab ove
 
 ## What It Does
 
-- **Top-Edge Style Toggle:** Choose between **Dynamic Island** (floating rounded pill) and **MacBook Notch** (flush top cutout) — plus **Left**, **Right**, and free-floating drag-and-drop placement on multi-monitor setups.
+- **OLED Default &amp; Clean Minimalism:** Pure `#000000` OLED surface by default with sleek adaptive per-tab heights and guaranteed tab-indicator sync.
+- **Clickable Notifications:** Clicking a Windows or addon notification focuses or launches its source app directly (`EnumWindows` focus + `IApplicationActivationManager` fallback for UWP/MSIX).
+- **Vertical Left/Right Edge Snapping:** Snapping to the Left or Right screen edge rotates the collapsed pill into a flush vertical capsule (`0px` gap) with vertical progress/HUD bars.
 - **Click or Hover to Open:** Off by default (click required so the pill stays out of your way); flip **Expand on hover** in Settings to open automatically when hovering.
 - **Now Playing (SMTC):** Live track title, artist, source app, album art thumbnail, adaptive accent color, smooth play/pause spring transitions, extrapolated timeline with click/drag seeking, and instant Previous / Play-Pause / Next controls.
 - **Shell-Hooked Volume &amp; Mute HUD:** Uses the Windows `eMultimedia` endpoint (matching the taskbar mixer and Bluetooth/headphone switches) with a passive read-only `WH_KEYBOARD_LL` observer so hardware volume keys wake the HUD instantly without intercepting keys.

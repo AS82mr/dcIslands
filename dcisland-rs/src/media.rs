@@ -270,13 +270,38 @@ fn dominant_accent_from_bytes(bytes: &[u8]) -> u32 {
             }
         }
     }
-    if best_score > 0.18 {
+    let picked = if best_score > 0.18 {
         best_rgb
     } else if cnt > 0 {
         (((sr / cnt) as u32) << 16) | (((sg / cnt) as u32) << 8) | ((sb / cnt) as u32)
     } else {
         0x00B7C3
+    };
+    ensure_oled_contrast(picked)
+}
+
+/// Keeps album-art accents crisp & legible on pure `#000000` OLED surfaces.
+/// Very dark / monochrome covers lift smoothly to crisp silver-white (`>= 135` luminance)
+/// so the Play button, progress bar, and app badge never blend into black.
+pub fn ensure_oled_contrast(rgb_hex: u32) -> u32 {
+    let r = ((rgb_hex >> 16) & 0xFF) as f32;
+    let g = ((rgb_hex >> 8) & 0xFF) as f32;
+    let b = (rgb_hex & 0xFF) as f32;
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let sat = if mx > 1.0 { (mx - mn) / mx } else { 0.0 };
+    if lum >= 122.0 {
+        return rgb_hex;
     }
+    if sat < 0.18 {
+        return 0xE2E8F0;
+    }
+    let scale = (148.0 / lum.max(18.0)).clamp(1.15, 4.5);
+    let nr = (r * scale).round().clamp(0.0, 255.0) as u32;
+    let ng = (g * scale).round().clamp(0.0, 255.0) as u32;
+    let nb = (b * scale).round().clamp(0.0, 255.0) as u32;
+    (nr << 16) | (ng << 8) | nb
 }
 
 fn read_thumbnail_bytes(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {

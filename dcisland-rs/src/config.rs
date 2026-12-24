@@ -138,7 +138,7 @@ impl Default for Config {
             theme_override: "dark".into(),
             pre_sync_theme_pick: String::new(),
             pre_sync_theme_override: String::new(),
-            glass_style: "liquid".into(),
+            glass_style: "oled".into(),
             glass_opacity: 0.84,
             glass_sheen: 0.72,
             motion_preset: "dynamic".into(),

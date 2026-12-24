@@ -235,7 +235,7 @@ pub struct DcIslandView {
     addons: Vec<ConnectedAddon>,
     clock_text: String,
 
-    last_clip: (i32, i32, i32, i32, bool),
+    last_clip: (i32, i32, i32, i32, u8),
     clip_is_full: bool,
     pending_theme_sync: bool,
     last_pill_state: PillState,
@@ -338,7 +338,7 @@ impl DcIslandView {
             notifs: Vec::new(),
             addons: Vec::new(),
             clock_text: fmt_clock_hhmm(),
-            last_clip: (0, 0, 0, 0, false),
+            last_clip: (0, 0, 0, 0, 0),
             clip_is_full: open_now,
             pending_theme_sync: false,
             last_pill_state: if open_now { PillState::Expanded } else { PillState::Idle },
@@ -422,17 +422,49 @@ impl DcIslandView {
         PillState::Idle
     }
 
+    fn select_tab(&mut self, tab: Tab, animate: bool) {
+        self.tab = tab;
+        let preset = if animate { self.motion_preset() } else { MotionPreset::Reduced };
+        self.rig.set_tab(tab as usize, preset);
+        if self.expanded {
+            let (tw, th, ty, tr) = self.target_geometry(PillState::Expanded);
+            self.rig.set_capsule(tw, th, ty, tr, true, self.motion_preset());
+        }
+    }
+
+    fn expanded_size(&self) -> (f32, f32) {
+        let is_side = matches!(self.cfg.dock(), DockMode::Left | DockMode::Right);
+        let w = if is_side { 428.0 } else { 440.0 };
+        let h = match self.tab {
+            Tab::NowPlaying => 228.0,
+            Tab::Addons => 224.0,
+            Tab::Notifs => 312.0,
+            Tab::Settings => 384.0,
+        };
+        (w, h)
+    }
+
     fn target_geometry(&self, state: PillState) -> (f32, f32, f32, f32) {
         let dock = self.cfg.dock();
+        let is_side = matches!(dock, DockMode::Left | DockMode::Right);
         let notch = dock == DockMode::Top && self.cfg.top_look() == TopStyle::Notch;
         let y_base = if notch { 0.0 } else { 10.0 };
         match state {
-            PillState::Expanded => (452.0, 396.0, if notch { 0.0 } else { 10.0 }, 26.0),
-            PillState::Notif => (382.0, 78.0, y_base, 22.0),
-            PillState::Volume | PillState::Brightness | PillState::KbdBacklight => (264.0, 40.0, y_base, 20.0),
-            PillState::Music => (258.0, 38.0, y_base, 19.0),
+            PillState::Expanded => {
+                let (w, h) = self.expanded_size();
+                (w, h, if notch { 0.0 } else { 10.0 }, 24.0)
+            }
+            PillState::Notif => {
+                if is_side { (324.0, 74.0, 0.0, 18.0) } else { (382.0, 78.0, y_base, 22.0) }
+            }
+            PillState::Volume | PillState::Brightness | PillState::KbdBacklight => {
+                if is_side { (38.0, 154.0, 0.0, 18.0) } else { (264.0, 40.0, y_base, 20.0) }
+            }
+            PillState::Music => {
+                if is_side { (38.0, 134.0, 0.0, 18.0) } else { (258.0, 38.0, y_base, 19.0) }
+            }
             PillState::Idle => match dock {
-                DockMode::Left | DockMode::Right => (30.0, 96.0, 0.0, 15.0),
+                DockMode::Left | DockMode::Right => (28.0, 96.0, 0.0, 14.0),
                 DockMode::Float => (54.0, 54.0, 0.0, 27.0),
                 DockMode::Top => {
                     if notch {
@@ -589,7 +621,7 @@ impl DcIslandView {
             self.clip_is_full = true;
             platform::clear_clip_async(self.hwnd, self.expanded);
             if !self.expanded {
-                self.last_clip = (0, 0, 0, 0, false);
+                self.last_clip = (0, 0, 0, 0, 0);
             }
             changed = true;
         }
@@ -611,7 +643,7 @@ impl DcIslandView {
             platform::clear_clip_async(self.hwnd, focus);
         } else {
             self.clip_is_full = false;
-            self.last_clip = (0, 0, 0, 0, false);
+            self.last_clip = (0, 0, 0, 0, 0);
         }
         let ps = self.current_pill_state();
         self.last_pill_state = ps;
@@ -654,7 +686,7 @@ impl DcIslandView {
             win_h,
         );
         platform::move_window_async(self.hwnd, wx, wy);
-        self.last_clip = (0, 0, 0, 0, false);
+        self.last_clip = (0, 0, 0, 0, 0);
         let (tw, th, ty, tr) = self.target_geometry(self.current_pill_state());
         self.rig.set_capsule(tw, th, ty, tr, self.expanded, self.motion_preset());
         cx.notify();
@@ -667,7 +699,7 @@ impl DcIslandView {
     pub fn update_slider_from_cursor(&mut self, cx_px: i32, win_l: i32, win_r: i32, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sl) = self.active_slider else { return };
         let sc = scale.max(0.5);
-        let panel_w = 452.0;
+        let panel_w = self.expanded_size().0;
         let panel_l = match self.cfg.dock() {
             DockMode::Left => (win_l as f32 / sc) + 10.0,
             DockMode::Right => (win_r as f32 / sc) - 10.0 - panel_w,
@@ -781,6 +813,7 @@ impl DcIslandView {
                             v.active_notif = Some(ToastItem {
                                 id: format!("upd-{ver}"),
                                 app: "dcIsland".into(),
+                                app_id: "dcisland".into(),
                                 title: format!("Update v{ver} ready"),
                                 body: "Open Settings → Updates to install.".into(),
                                 accent_rgb: 0x00B7C3,
@@ -991,7 +1024,7 @@ impl DcIslandView {
             )
     }
 
-    fn render_now_playing_tab(&self, now: f64, play_t: f32, vol_t: f32, bri_t: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_now_playing_tab(&self, now: f64, play_t: f32, _vol_t: f32, _bri_t: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
         let m = &self.media;
         let now_inst = Instant::now();
@@ -1003,31 +1036,31 @@ impl DcIslandView {
         } else {
             live_pos
         };
-        let vol_pct = (vol_t * 100.0).round() as u32;
-        let bri_pct = (bri_t * 100.0).round() as u32;
-        let art_sz = if m.has_media { 52.0 + 6.0 * play_t } else { 54.0 };
-        let art_op = if m.has_media { 0.78 + 0.22 * play_t } else { 1.0 };
+        let art_sz = if m.has_media { 48.0 + 6.0 * play_t } else { 52.0 };
+        let art_op = if m.has_media { 0.80 + 0.20 * play_t } else { 1.0 };
 
         div()
-            .id("media-scroll")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            // Hero Media Card (pure audio player — zero unrelated addon redirects!)
+            .justify_center()
+            .px(px(12.0))
+            .pb(px(12.0))
+            .pt(px(2.0))
+            // Minimalist iPhone/MacBook Dynamic Island Audio Card
             .child(
                 div()
-                    .p(px(11.0))
+                    .px(px(13.0))
+                    .py(px(12.0))
                     .rounded(px(18.0))
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(9.0))
+                    // Row 1: Album Art + Track Info + Equalizer
                     .child(
                         div()
                             .flex()
@@ -1035,14 +1068,14 @@ impl DcIslandView {
                             .gap(px(11.0))
                             .child(
                                 div()
-                                    .w(px(58.0))
-                                    .h(px(58.0))
+                                    .w(px(54.0))
+                                    .h(px(54.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .opacity(art_op)
-                                    .child(self.render_art(art_sz, 13.0, if m.has_media { m.accent_rgb } else { p.accent_u })),
+                                    .child(self.render_art(art_sz, 12.0, if m.has_media { m.accent_rgb } else { p.accent_u })),
                             )
                             .child(
                                 div()
@@ -1050,16 +1083,16 @@ impl DcIslandView {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.5))
+                                    .gap(px(2.0))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(6.0))
+                                            .gap(px(8.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(px(13.4))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.text)
                                                     .truncate()
@@ -1069,79 +1102,36 @@ impl DcIslandView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.8))
+                                            .text_size(px(11.0))
                                             .text_color(p.text_dim)
                                             .truncate()
                                             .child(if m.has_media {
-                                                if !m.artist.is_empty() { m.artist.clone() } else { m.app_name.clone() }
+                                                if !m.artist.is_empty() {
+                                                    format!("{} · {}", m.artist, m.app_name)
+                                                } else {
+                                                    m.app_name.clone()
+                                                }
                                             } else {
-                                                "Start Spotify, YouTube Music, or any player".into()
+                                                "Play music in any app".into()
                                             }),
-                                    )
-                                    .when(m.has_media, |el| {
-                                        el.child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(99.0))
-                                                .bg(rgba_u(m.accent_rgb, 0.18))
-                                                .text_color(med_col)
-                                                .text_size(px(9.2))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .self_start()
-                                                .child(m.app_name.clone()),
-                                        )
-                                    }),
+                                    ),
                             ),
                     )
-                    // Interactive Seek Bar (smooth 240 Hz live extrapolation + click/drag seek!)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().text_size(px(9.4)).text_color(p.text_muted).w(px(30.0)).child(fmt_time(disp_pos)))
-                            .child(
-                                div()
-                                    .id("med-seek-track")
-                                    .flex_1()
-                                    .h(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        if this.media.has_media && this.media.duration_secs > 0.5 {
-                                            this.active_slider = Some(ActiveSlider::MediaSeek);
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(if self.active_slider == Some(ActiveSlider::MediaSeek) { 6.5 } else { 4.5 }))
-                                            .rounded(px(99.0))
-                                            .bg(p.surface_active)
-                                            .overflow_hidden()
-                                            .child(div().h_full().w(relative(prog_frac)).rounded(px(99.0)).bg(med_col)),
-                                    ),
-                            )
-                            .child(div().text_size(px(9.4)).text_color(p.text_muted).w(px(30.0)).text_right().child(fmt_time(m.duration_secs))),
-                    )
-                    // Transport controls (optimistic Play/Pause + zero-latency channel!)
+                    // Row 2: Transport Controls (above progress bar!)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(14.0))
-                            .child(self.icon_btn("med-prev", IconName::SkipBack, 18.0, p.text, cx.listener(|this, _, _, _| {
+                            .gap(px(18.0))
+                            .child(self.icon_btn("med-prev", IconName::SkipBack, 17.0, p.text, cx.listener(|this, _, _, _| {
                                 this.media_svc.send(MediaCmd::Previous);
                             })))
                             .child(
                                 div()
                                     .id("med-play")
-                                    .w(px(38.0))
-                                    .h(px(38.0))
+                                    .w(px(36.0))
+                                    .h(px(36.0))
                                     .rounded(px(99.0))
                                     .bg(med_col)
                                     .flex()
@@ -1167,146 +1157,48 @@ impl DcIslandView {
                                     }))
                                     .child(vec_icon(
                                         if m.is_playing { IconName::Pause } else { IconName::Play },
-                                        17.0,
+                                        16.0,
                                         rgb(0x070E14).into(),
                                     )),
                             )
-                            .child(self.icon_btn("med-next", IconName::SkipForward, 18.0, p.text, cx.listener(|this, _, _, _| {
+                            .child(self.icon_btn("med-next", IconName::SkipForward, 17.0, p.text, cx.listener(|this, _, _, _| {
                                 this.media_svc.send(MediaCmd::Next);
                             }))),
-                    ),
-            )
-            // Master Volume Slider Card
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(14.0))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(self.icon_btn("vol-mute", if self.audio.muted { IconName::VolumeX } else { IconName::Volume2 }, 14.0, if self.audio.muted { p.danger } else { p.text_dim }, cx.listener(|this, _, _, cx| {
-                        this.audio_svc.toggle_mute();
-                        this.vol_hud_until = Instant::now() + Duration::from_millis(1600);
-                        this.last_hud_kind = HudKind::Volume;
-                        cx.notify();
-                    })))
+                    )
+                    // Row 3: Song Timer & Interactive Seek Bar
                     .child(
                         div()
-                            .id("vol-track")
-                            .flex_1()
-                            .h(px(22.0))
                             .flex()
                             .items_center()
-                            .relative()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.active_slider = Some(ActiveSlider::Volume);
-                                cx.notify();
-                            }))
-                            .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(vol_t)).rounded(px(99.0)).bg(if self.audio.muted { p.danger } else { p.accent })))
-                            .child(render_crystal_thumb(p, 332.0, vol_t, self.active_slider == Some(ActiveSlider::Volume))),
-                    )
-                    .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_dim).child(if self.audio.muted { "Mute".into() } else { format!("{vol_pct}%") })),
-            )
-            // Display Brightness Slider Card (WMI / DDC-CI)
-            .when(self.brightness.available, |el| {
-                let amber: Hsla = rgb(0xFBBF24).into();
-                el.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(14.0))
-                        .bg(p.surface)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(div().w(px(24.0)).h(px(24.0)).flex().items_center().justify_center().child(vec_icon(IconName::Sun, 14.5, amber)))
-                        .child(
-                            div()
-                                .id("bri-track")
-                                .flex_1()
-                                .h(px(22.0))
-                                .flex()
-                                .items_center()
-                                .relative()
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    this.active_slider = Some(ActiveSlider::Brightness);
-                                    cx.notify();
-                                }))
-                                .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(bri_t)).rounded(px(99.0)).bg(amber)))
-                                .child(render_crystal_thumb(p, 332.0, bri_t, self.active_slider == Some(ActiveSlider::Brightness))),
-                        )
-                        .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_dim).child(format!("{bri_pct}%"))),
-                )
-            })
-            // Keyboard Backlight 4-step Segmented Control (ASUS HID)
-            .when(self.kbd.available, |el| {
-                let cur_lv = self.kbd.level.min(3);
-                el.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .rounded(px(14.0))
-                        .bg(p.surface)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(vec_icon(IconName::Keyboard, 14.5, if cur_lv > 0 { p.accent } else { p.text_muted }))
-                                .child(div().text_size(px(10.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).child("Keyboard Light")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .p(px(2.5))
-                                .rounded(px(9.0))
-                                .bg(p.input_bg)
-                                .border_1()
-                                .border_color(p.border)
-                                .children([(0u8, "Off"), (1u8, "Low"), (2u8, "Med"), (3u8, "High")].into_iter().map(|(lv, lbl)| {
-                                    let active = cur_lv == lv;
-                                    div()
-                                        .id(ElementId::Name(format!("kbd-lv-{lv}").into()))
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.5))
-                                        .bg(if active { p.accent_soft } else { Hsla::from(rgba(0)) })
-                                        .border_1()
-                                        .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
-                                        .text_size(px(9.8))
-                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                        .text_color(if active { p.accent } else { p.text_dim })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.kbd_svc.set_level(lv);
-                                            this.kbd.level = lv;
-                                            this.prev_kbd.level = lv;
-                                            this.rig.kbd_fill.set_target(lv as f32 / 3.0, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
-                                            this.kbd_hud_until = Instant::now() + Duration::from_millis(1600);
-                                            this.last_hud_kind = HudKind::KbdBacklight;
+                            .gap(px(8.0))
+                            .child(div().text_size(px(9.6)).text_color(p.text_muted).w(px(30.0)).child(fmt_time(disp_pos)))
+                            .child(
+                                div()
+                                    .id("med-seek-track")
+                                    .flex_1()
+                                    .h(px(14.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if this.media.has_media && this.media.duration_secs > 0.5 {
+                                            this.active_slider = Some(ActiveSlider::MediaSeek);
                                             cx.notify();
-                                        }))
-                                        .child(lbl)
-                                })),
-                        ),
-                )
-            })
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(if self.active_slider == Some(ActiveSlider::MediaSeek) { 6.0 } else { 4.2 }))
+                                            .rounded(px(99.0))
+                                            .bg(p.surface_active)
+                                            .overflow_hidden()
+                                            .child(div().h_full().w(relative(prog_frac)).rounded(px(99.0)).bg(med_col)),
+                                    ),
+                            )
+                            .child(div().text_size(px(9.6)).text_color(p.text_muted).w(px(30.0)).text_right().child(fmt_time(m.duration_secs))),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1349,19 +1241,32 @@ impl DcIslandView {
                                 .flex_col()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(vec_icon(IconName::Bell, 22.0, p.text_muted))
-                                .child(div().text_size(px(11.8)).text_color(p.text_dim).child("All caught up"))
-                                .child(div().text_size(px(9.8)).text_color(p.text_muted).child("Windows & addon notifications appear here automatically.")),
+                                .child(vec_icon(IconName::Bell, 20.0, p.text_muted))
+                                .child(div().text_size(px(11.4)).text_color(p.text_dim).child("No notifications")),
                         )
                     })
                     .children(self.notifs.iter().enumerate().map(|(i, n)| {
                         let id_rm = n.id.clone();
+                        let open_aid = n.app_id.clone();
+                        let open_app = n.app.clone();
+                        let from_addon = n.from_addon;
                         div()
+                            .id(ElementId::Name(format!("nf-card-{i}").into()))
                             .p(px(10.0))
                             .rounded(px(13.0))
                             .bg(p.surface)
                             .border_1()
                             .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.surface_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if from_addon && !open_aid.is_empty() {
+                                    this.hub.launch_addon_by_id(&open_aid);
+                                } else {
+                                    platform::activate_app_for_notification(&open_aid, &open_app);
+                                }
+                                this.set_expanded(false, false, cx);
+                            }))
                             .flex()
                             .flex_col()
                             .gap(px(3.5))
@@ -1404,28 +1309,8 @@ impl DcIslandView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(px(13.0))
-                            .bg(p.input_bg)
-                            .border_1()
-                            .border_color(p.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(div().w(px(7.5)).h(px(7.5)).rounded(px(99.0)).bg(if self.hub.port > 0 { p.ok } else { p.danger }))
-                                    .child(div().text_size(px(11.0)).text_color(p.text).child("Central Hub IPC")),
-                            )
-                            .child(div().text_size(px(10.0)).text_color(p.text_muted).child(format!("127.0.0.1:{} · v1", self.hub.port))),
-                    )
                     .when(self.addons.is_empty(), |el| {
-                        el.child(div().py(px(28.0)).text_center().text_size(px(11.2)).text_color(p.text_muted).child("No companion addons discovered yet."))
+                        el.child(div().py(px(36.0)).text_center().text_size(px(11.2)).text_color(p.text_muted).child("No addons connected"))
                     })
                     .children(self.addons.iter().enumerate().map(|(i, a)| {
                         let a_launch = a.clone();
@@ -1484,7 +1369,7 @@ impl DcIslandView {
         let preset = self.motion_preset();
         let p = self.palette.clone();
         let is_liq = p.is_liquid;
-        let seg_w = 404.0_f32;
+        let seg_w = if matches!(self.cfg.dock(), DockMode::Left | DockMode::Right) { 380.0_f32 } else { 392.0_f32 };
         let autostart = platform::is_autostart_enabled();
 
         let top_x = self.rig.top_style_idx.sample(now);
@@ -1557,14 +1442,14 @@ impl DcIslandView {
         let t_hide = self.setting_toggle("set-autohide", "Auto-hide when idle", Some("Tuck pill until cursor touches edge"), self.cfg.auto_hide_idle, preset, now, cx.listener(|this, _, _, cx| {
             this.cfg.auto_hide_idle = !this.cfg.auto_hide_idle;
             config::save(&this.cfg);
-            this.last_clip = (0, 0, 0, 0, false);
+            this.last_clip = (0, 0, 0, 0, 0);
             cx.notify();
         }));
         let hide_sub_t = self.rig.sample_toggle("set-hide-sub", self.cfg.auto_hide_idle, preset, now);
         let t_hide_invis = self.setting_toggle("set-autohide-invis", "Hide completely (no edge line)", Some("Zero pixels until hovered or Ctrl+Alt+I"), self.cfg.auto_hide_invisible, preset, now, cx.listener(|this, _, _, cx| {
             this.cfg.auto_hide_invisible = !this.cfg.auto_hide_invisible;
             config::save(&this.cfg);
-            this.last_clip = (0, 0, 0, 0, false);
+            this.last_clip = (0, 0, 0, 0, 0);
             cx.notify();
         }));
         let t_auto = self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, preset, now, cx.listener(move |_, _, _, cx| {
@@ -1648,7 +1533,7 @@ impl DcIslandView {
                                                 this.rig.top_style_idx.set_target(ix as f32, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
                                                 let (tw, th, ty, tr) = this.target_geometry(this.current_pill_state());
                                                 this.rig.set_capsule(tw, th, ty, tr, this.expanded, this.motion_preset());
-                                                this.last_clip = (0, 0, 0, 0, false);
+                                                this.last_clip = (0, 0, 0, 0, 0);
                                                 cx.notify();
                                             }))
                                             .child(lbl)
@@ -1936,6 +1821,11 @@ impl Render for DcIslandView {
         let radius = self.rig.cur_radius.sample(now).max(12.0);
         let content_t = self.rig.content.sample(now).clamp(0.0, 1.0);
         let reveal = self.rig.pill_reveal.sample(now).clamp(0.0, 1.0);
+        // Defensive tab indicator sync guard: top pill can NEVER drift out of sync with active page!
+        let desired_tab_x = self.tab as usize as f32;
+        if (self.rig.tab_index.target() - desired_tab_x).abs() > 0.01 {
+            self.rig.tab_index.set_target(desired_tab_x, now, false);
+        }
         let tab_x = self.rig.tab_index.sample(now);
         let tab_vel = self.rig.tab_index.remaining_delta(now).min(1.0);
         let tab_fade = self.rig.tab_fade.sample(now).clamp(0.0, 1.0);
@@ -1947,8 +1837,18 @@ impl Render for DcIslandView {
         let win_w = f32::from(vp.width).max(400.0);
         let win_h = f32::from(vp.height).max(360.0);
         let dock = self.cfg.dock();
+        let is_side = matches!(dock, DockMode::Left | DockMode::Right);
         let ps = self.current_pill_state();
         let notch = dock == DockMode::Top && self.cfg.top_look() == TopStyle::Notch;
+        let flat_edge = if dock == DockMode::Top && notch {
+            platform::FlatEdge::Top
+        } else if dock == DockMode::Left && !self.expanded {
+            platform::FlatEdge::Left
+        } else if dock == DockMode::Right && !self.expanded {
+            platform::FlatEdge::Right
+        } else {
+            platform::FlatEdge::None
+        };
         let p = self.palette.clone();
 
         let hide_eff = if self.expanded || ps != PillState::Idle { 1.0 } else { reveal };
@@ -1975,15 +1875,15 @@ impl Render for DcIslandView {
         // Update tight Win32 click-through pill clip when settled & collapsed
         if !self.expanded && !self.dragging && !self.rig.any_moving() {
             if invis_tucked {
-                if self.last_clip != (-1, -1, -1, -1, true) {
-                    self.last_clip = (-1, -1, -1, -1, true);
+                if self.last_clip != (-1, -1, -1, -1, 255) {
+                    self.last_clip = (-1, -1, -1, -1, 255);
                     platform::set_empty_region_async(self.hwnd);
                 }
             } else {
-                let key = (cap_left.round() as i32, cap_top.round() as i32, cur_w.round() as i32, cur_h.round() as i32, notch);
+                let key = (cap_left.round() as i32, cap_top.round() as i32, cur_w.round() as i32, cur_h.round() as i32, flat_edge as u8);
                 if key != self.last_clip {
                     self.last_clip = key;
-                    platform::set_pill_clip_async(self.hwnd, cap_left, cap_top, cur_w, cur_h, radius, notch, self.scale);
+                    platform::set_pill_clip_async(self.hwnd, cap_left, cap_top, cur_w, cur_h, radius, flat_edge, self.scale);
                 }
             }
         }
@@ -2015,10 +1915,11 @@ impl Render for DcIslandView {
             .overflow_hidden()
             .shadow_lg();
 
-        capsule = if notch {
-            capsule.rounded_b(px(radius)).border_t_0()
-        } else {
-            capsule.rounded(px(radius))
+        capsule = match flat_edge {
+            platform::FlatEdge::Top => capsule.rounded_b(px(radius)).border_t_0(),
+            platform::FlatEdge::Left => capsule.rounded_r(px(radius)).border_l_0(),
+            platform::FlatEdge::Right => capsule.rounded_l(px(radius)).border_r_0(),
+            platform::FlatEdge::None => capsule.rounded(px(radius)),
         };
 
         let root = div()
@@ -2047,24 +1948,36 @@ impl Render for DcIslandView {
         let out = root.child(
             capsule
                 .when(!self.expanded, |el| {
+                    let vertical_pill = is_side && ps != PillState::Notif;
+                    let notif_click = self.active_notif.clone();
                     el.child(
                         div()
                             .id("di-pill-click")
                             .size_full()
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
+                            .when(vertical_pill, |d| d.py(px(10.0)).px(px(0.0)).flex().flex_col().items_center().justify_between().gap(px(6.0)))
+                            .when(!vertical_pill, |d| d.px(px(12.0)).flex().items_center().justify_between().gap(px(8.0)))
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
                                 this.drag_armed = Some(platform::cursor_pos());
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if ps == PillState::Notif {
-                                    this.tab = Tab::Notifs;
+                                    if let Some(ref item) = notif_click {
+                                        if item.from_addon && !item.app_id.is_empty() {
+                                            this.hub.launch_addon_by_id(&item.app_id);
+                                        } else if !item.app_id.is_empty() || !item.app.is_empty() {
+                                            platform::activate_app_for_notification(&item.app_id, &item.app);
+                                        } else {
+                                            this.select_tab(Tab::Notifs, false);
+                                            this.set_expanded(true, true, cx);
+                                        }
+                                        this.active_notif = None;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.select_tab(Tab::Notifs, false);
                                 } else if ps == PillState::Music {
-                                    this.tab = Tab::NowPlaying;
+                                    this.select_tab(Tab::NowPlaying, false);
                                 }
                                 this.set_expanded(true, true, cx);
                             }))
@@ -2120,21 +2033,35 @@ impl Render for DcIslandView {
                                     })))
                                 })
                             })
-                            .when(ps == PillState::Volume, |c| {
+                            .when(ps == PillState::Volume && !is_side, |c| {
                                 let pct = (vol_t * 100.0).round() as u32;
                                 let bar_col = if self.audio.muted { p.danger } else { rgb(0xFFFFFF).into() };
                                 c.child(vec_icon(if self.audio.muted { IconName::VolumeX } else { IconName::Volume2 }, 13.5, bar_col))
                                     .child(div().flex_1().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF2A)).overflow_hidden().child(div().h_full().w(relative(vol_t)).rounded(px(99.0)).bg(bar_col)))
                                     .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(if self.audio.muted { "Mute".into() } else { format!("{pct}%") }))
                             })
-                            .when(ps == PillState::Brightness, |c| {
+                            .when(ps == PillState::Volume && is_side, |c| {
+                                let pct = (vol_t * 100.0).round() as u32;
+                                let bar_col = if self.audio.muted { p.danger } else { rgb(0xFFFFFF).into() };
+                                c.child(div().text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(if self.audio.muted { "M".into() } else { format!("{pct}") }))
+                                    .child(div().flex_1().w(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF2A)).overflow_hidden().flex().flex_col().justify_end().child(div().w_full().h(relative(vol_t)).rounded(px(99.0)).bg(bar_col)))
+                                    .child(vec_icon(if self.audio.muted { IconName::VolumeX } else { IconName::Volume2 }, 13.0, bar_col))
+                            })
+                            .when(ps == PillState::Brightness && !is_side, |c| {
                                 let pct = (bri_t * 100.0).round() as u32;
                                 let amber: Hsla = rgb(0xFBBF24).into();
                                 c.child(vec_icon(IconName::Sun, 14.0, amber))
                                     .child(div().flex_1().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF2A)).overflow_hidden().child(div().h_full().w(relative(bri_t)).rounded(px(99.0)).bg(amber)))
                                     .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(format!("{pct}%")))
                             })
-                            .when(ps == PillState::KbdBacklight, |c| {
+                            .when(ps == PillState::Brightness && is_side, |c| {
+                                let pct = (bri_t * 100.0).round() as u32;
+                                let amber: Hsla = rgb(0xFBBF24).into();
+                                c.child(div().text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(format!("{pct}")))
+                                    .child(div().flex_1().w(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF2A)).overflow_hidden().flex().flex_col().justify_end().child(div().w_full().h(relative(bri_t)).rounded(px(99.0)).bg(amber)))
+                                    .child(vec_icon(IconName::Sun, 13.0, amber))
+                            })
+                            .when(ps == PillState::KbdBacklight && !is_side, |c| {
                                 let lv = self.kbd.level.min(3);
                                 let lbl = match lv { 0 => "Off", 1 => "Low", 2 => "Med", _ => "High" };
                                 let lit: Hsla = rgb(0x38BDF8).into();
@@ -2151,10 +2078,34 @@ impl Render for DcIslandView {
                                     )
                                     .child(div().w(px(34.0)).text_right().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(lbl))
                             })
-                            .when(ps == PillState::Music, |c| {
+                            .when(ps == PillState::KbdBacklight && is_side, |c| {
+                                let lv = self.kbd.level.min(3);
+                                let lit: Hsla = rgb(0x38BDF8).into();
+                                c.child(div().text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(format!("{lv}/3")))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .w(px(5.0))
+                                            .flex()
+                                            .flex_col()
+                                            .justify_end()
+                                            .gap(px(4.0))
+                                            .children((1u8..=3u8).rev().map(|seg| {
+                                                div().w_full().flex_1().rounded(px(99.0)).bg(if lv >= seg { lit } else { rgba(0xFFFFFF2A).into() })
+                                            })),
+                                    )
+                                    .child(vec_icon(IconName::Keyboard, 13.0, if lv > 0 { lit } else { rgba(0xFFFFFF88).into() }))
+                            })
+                            .when(ps == PillState::Music && !is_side, |c| {
                                 let accent_c = rgba_u(self.media.accent_rgb, 1.0);
                                 c.child(self.render_art(22.0, 6.0, self.media.accent_rgb))
                                     .child(div().flex_1().min_w_0().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0xFFFFFF)).truncate().child(self.media.title.clone()))
+                                    .child(self.render_equalizer(accent_c, play_t, now))
+                            })
+                            .when(ps == PillState::Music && is_side, |c| {
+                                let accent_c = rgba_u(self.media.accent_rgb, 1.0);
+                                c.child(self.render_art(24.0, 7.0, self.media.accent_rgb))
+                                    .child(div().flex_1().w(px(2.5)).rounded(px(99.0)).bg(rgba(0xFFFFFF1E)).overflow_hidden().flex().flex_col().justify_end().child(div().w_full().h(relative(self.media.live_progress(Instant::now()))).rounded(px(99.0)).bg(accent_c)))
                                     .child(self.render_equalizer(accent_c, play_t, now))
                             })
                             .when(ps == PillState::Idle && dock == DockMode::Top, |c| {
@@ -2166,17 +2117,24 @@ impl Render for DcIslandView {
                                         .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(p.ok))
                                         .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(0xFFFFFFE8)).child(self.clock_text.clone())),
                                 )
-                                .when_some(hg_badge, |el2, (b, col)| {
+                                .when_some(hg_badge.clone(), |el2, (b, col)| {
                                     el2.child(div().px(px(5.5)).py(px(0.5)).rounded(px(99.0)).bg(rgba_u(col, 0.28)).text_color(rgb(col)).text_size(px(9.2)).font_weight(FontWeight::BOLD).child(b))
                                 })
                             })
-                            .when(ps == PillState::Idle && dock != DockMode::Top, |c| {
-                                c.justify_center().px(px(0.0)).child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(p.accent))
+                            .when(ps == PillState::Idle && is_side, |c| {
+                                c.justify_center()
+                                    .child(div().w(px(3.5)).h(px(32.0)).rounded(px(99.0)).bg(p.accent))
+                                    .when_some(hg_badge.clone(), |el2, (b, col)| {
+                                        el2.child(div().px(px(3.5)).py(px(1.0)).rounded(px(99.0)).bg(rgba_u(col, 0.30)).text_color(rgb(col)).text_size(px(8.5)).font_weight(FontWeight::BOLD).child(b))
+                                    })
+                            })
+                            .when(ps == PillState::Idle && dock == DockMode::Float, |c| {
+                                c.justify_center().px(px(0.0)).child(div().w(px(8.0)).h(px(8.0)).rounded(px(99.0)).bg(p.accent))
                             }),
                     )
                 })
                 .when(self.expanded && content_t > 0.05, |el| {
-                    let tab_track_w = 428.0_f32;
+                    let tab_track_w = self.expanded_size().0 - 24.0;
                     let slot_w = tab_track_w / 4.0;
                     el.child(
                         div()
@@ -2272,8 +2230,7 @@ impl Render for DcIslandView {
                                                     .text_color(if active { if p.is_liquid { p.text } else { p.accent } } else { p.text_dim })
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.tab = tb;
-                                                        this.rig.set_tab(tb as usize, this.motion_preset());
+                                                        this.select_tab(tb, true);
                                                         cx.notify();
                                                     }))
                                                     .child(lbl)

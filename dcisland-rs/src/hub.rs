@@ -220,13 +220,14 @@ pub fn handle_hub_line(
                     .lock()
                     .ok()
                     .and_then(|m| m.get(&id).map(|a| a.name.clone()))
-                    .unwrap_or(id)
+                    .unwrap_or_else(|| id.clone())
             };
             let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut pg) = pending_toasts.lock() {
                 pg.push(ToastItem {
                     id: format!("hub-{n}"),
                     app: app_name,
+                    app_id: id,
                     title,
                     body,
                     accent_rgb: acc,
@@ -336,6 +337,15 @@ impl AddonHub {
         let mut cmd = Command::new(&addon.exe);
         cmd.args(&addon.toggle_args).creation_flags(CREATE_NO_WINDOW);
         cmd.spawn().is_ok()
+    }
+
+    pub fn launch_addon_by_id(&self, id: &str) -> bool {
+        let found = self.addons.lock().ok().and_then(|m| m.get(id).cloned());
+        if let Some(a) = found {
+            self.launch_addon(&a)
+        } else {
+            false
+        }
     }
 
     #[allow(dead_code)]
