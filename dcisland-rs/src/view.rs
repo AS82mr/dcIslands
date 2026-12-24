@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,7 +15,7 @@ use crate::kbd_backlight::{KbdBacklightService, KbdBacklightState};
 use crate::media::{MediaCmd, MediaService, MediaSnapshot};
 use crate::notifications::{NotificationWatcher, ToastItem, now_secs};
 use crate::spring::{DcIslandRig, MotionPreset};
-use crate::theme::{self, Palette, ThemeEntry, ThemeSource};
+use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource};
 use crate::updater::{self, CheckResult, UpdateInfo};
 use crate::win::platform;
 
@@ -39,9 +40,10 @@ enum Tab {
 pub enum ActiveSlider {
     Opacity,
     Sheen,
-    Volume,
-    Brightness,
     MediaSeek,
+    ColorHue,
+    ColorSat,
+    ColorVal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +220,10 @@ pub struct DcIslandView {
 
     media: MediaSnapshot,
     optimistic_play_until: Instant,
+    optimistic_seek_until: Instant,
+    optimistic_seek_target: f64,
+    optimistic_seek_anchor: Instant,
+    optimistic_seek_track: String,
     media_seek_frac: Option<f32>,
     audio: AudioState,
     prev_audio: AudioState,
@@ -244,6 +250,15 @@ pub struct DcIslandView {
     update_installing: bool,
     update_available: Option<UpdateInfo>,
     update_status_text: String,
+
+    creating_theme: bool,
+    theme_name_input: Entity<InputState>,
+    theme_draft: CustomThemeDraft,
+    active_color_token: usize,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
+    theme_studio_msg: String,
 
     focus_handle: FocusHandle,
 }
@@ -299,6 +314,9 @@ impl DcIslandView {
 
         let open_now = start_expanded || cfg.pinned_open;
         let past = Instant::now() - Duration::from_secs(10);
+        let init_draft = CustomThemeDraft::default();
+        let (ph, ps_init, pv) = theme::rgb_to_hsv(init_draft.accent);
+        let theme_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Theme name (e.g. Velvet OLED)"));
         let this = Self {
             hwnd,
             cfg,
@@ -322,6 +340,10 @@ impl DcIslandView {
             hub,
             media: MediaSnapshot::default(),
             optimistic_play_until: past,
+            optimistic_seek_until: past,
+            optimistic_seek_target: 0.0,
+            optimistic_seek_anchor: past,
+            optimistic_seek_track: String::new(),
             media_seek_frac: None,
             audio: initial_audio,
             prev_audio: initial_audio,
@@ -346,6 +368,14 @@ impl DcIslandView {
             update_installing: false,
             update_available: None,
             update_status_text: format!("Up to date · v{}", updater::CURRENT_VERSION),
+            creating_theme: false,
+            theme_name_input,
+            theme_draft: init_draft,
+            active_color_token: 0,
+            picker_h: ph,
+            picker_s: ps_init,
+            picker_v: pv,
+            theme_studio_msg: String::new(),
             focus_handle: cx.focus_handle(),
         };
 
@@ -432,6 +462,10 @@ impl DcIslandView {
         }
     }
 
+    pub fn interaction_locked(&self, window: &Window, cx: &App) -> bool {
+        self.creating_theme || self.theme_name_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
     fn expanded_size(&self) -> (f32, f32) {
         let is_side = matches!(self.cfg.dock(), DockMode::Left | DockMode::Right);
         let w = if is_side { 428.0 } else { 440.0 };
@@ -439,7 +473,7 @@ impl DcIslandView {
             Tab::NowPlaying => 228.0,
             Tab::Addons => 224.0,
             Tab::Notifs => 312.0,
-            Tab::Settings => 384.0,
+            Tab::Settings => if self.creating_theme { 418.0 } else { 384.0 },
         };
         (w, h)
     }
@@ -508,10 +542,27 @@ impl DcIslandView {
             changed = true;
         }
 
-        // Media snapshot (respect brief optimistic window after clicking Play/Pause!)
+        // Media snapshot (respect optimistic Play/Pause AND Seek windows so progress bar never snaps back!)
         let mut m = self.media_svc.snapshot();
-        if Instant::now() < self.optimistic_play_until && m.has_media && m.title == self.media.title {
+        let now_i = Instant::now();
+        if now_i < self.optimistic_play_until && m.has_media && m.title == self.media.title {
             m.is_playing = self.media.is_playing;
+        }
+        if now_i < self.optimistic_seek_until && m.has_media && m.title == self.optimistic_seek_track {
+            let expected = self.optimistic_seek_target
+                + if m.is_playing {
+                    now_i.saturating_duration_since(self.optimistic_seek_anchor).as_secs_f64()
+                } else {
+                    0.0
+                };
+            if (m.position_secs - expected).abs() <= 2.5 {
+                // SMTC caught up to the seeked position — release optimistic hold!
+                self.optimistic_seek_until = now_i - Duration::from_secs(1);
+            } else {
+                // Stale pre-seek SMTC poll — hold our target timeline cleanly so bar never bounces!
+                m.position_secs = self.optimistic_seek_target;
+                m.timeline_anchor = self.optimistic_seek_anchor;
+            }
         }
         if m != self.media {
             let play_target = if m.has_media && m.is_playing { 1.0 } else { 0.0 };
@@ -706,8 +757,8 @@ impl DcIslandView {
             _ => ((win_l + win_r) as f32 * 0.5 / sc) - panel_w * 0.5,
         };
         let (track_l, track_w) = match sl {
-            ActiveSlider::Volume | ActiveSlider::Brightness => (panel_l + 50.0, panel_w - 118.0),
             ActiveSlider::MediaSeek => (panel_l + 62.0, panel_w - 124.0),
+            ActiveSlider::ColorHue | ActiveSlider::ColorSat | ActiveSlider::ColorVal => (panel_l + 32.0, panel_w - 64.0),
             _ => (panel_l + 32.0, panel_w - 64.0),
         };
         let frac = ((cx_px as f32 / sc - track_l) / track_w).clamp(0.0, 1.0);
@@ -722,23 +773,26 @@ impl DcIslandView {
                 self.rig.glass_sheen.set_target(frac, self.rig.now(), false);
                 self.reload_theme_now(Some(window), cx);
             }
-            ActiveSlider::Volume => {
-                self.audio_svc.set_volume(frac);
-                self.rig.vol_fill.set_target(frac, self.rig.now(), false);
-                self.vol_hud_until = Instant::now() + Duration::from_millis(1200);
-                self.last_hud_kind = HudKind::Volume;
-                cx.notify();
-            }
-            ActiveSlider::Brightness => {
-                let lv = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
-                self.bright_svc.set_level(lv);
-                self.rig.bright_fill.set_target(frac, self.rig.now(), false);
-                self.bright_hud_until = Instant::now() + Duration::from_millis(1200);
-                self.last_hud_kind = HudKind::Brightness;
-                cx.notify();
-            }
             ActiveSlider::MediaSeek => {
                 self.media_seek_frac = Some(frac);
+                cx.notify();
+            }
+            ActiveSlider::ColorHue => {
+                self.picker_h = frac * 359.0;
+                let rgb24 = theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                self.theme_draft.set_token(self.active_color_token, rgb24);
+                cx.notify();
+            }
+            ActiveSlider::ColorSat => {
+                self.picker_s = frac;
+                let rgb24 = theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                self.theme_draft.set_token(self.active_color_token, rgb24);
+                cx.notify();
+            }
+            ActiveSlider::ColorVal => {
+                self.picker_v = frac;
+                let rgb24 = theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                self.theme_draft.set_token(self.active_color_token, rgb24);
                 cx.notify();
             }
         }
@@ -754,8 +808,13 @@ impl DcIslandView {
                     if let Some(f) = self.media_seek_frac.take() {
                         if self.media.duration_secs > 0.5 {
                             let target = (f as f64) * self.media.duration_secs;
+                            let now_i = Instant::now();
                             self.media.position_secs = target;
-                            self.media.timeline_anchor = Instant::now();
+                            self.media.timeline_anchor = now_i;
+                            self.optimistic_seek_until = now_i + Duration::from_millis(1200);
+                            self.optimistic_seek_target = target;
+                            self.optimistic_seek_anchor = now_i;
+                            self.optimistic_seek_track = self.media.title.clone();
                             self.media_svc.send(MediaCmd::Seek(target));
                         }
                     }
@@ -1477,7 +1536,19 @@ impl DcIslandView {
         let surf_slot_w = (seg_w - 2.0) / 5.0;
         let dock_slot_w = (seg_w - 2.0) / 4.0;
         let builtins: Vec<ThemeEntry> = self.available_themes.iter().filter(|t| t.source == ThemeSource::BuiltIn).cloned().collect();
+        let customs: Vec<ThemeEntry> = self.available_themes.iter().filter(|t| t.source == ThemeSource::Custom).cloned().collect();
         let rf_packs: Vec<ThemeEntry> = self.available_themes.iter().filter(|t| t.source == ThemeSource::RustyFiles).cloned().collect();
+        let draft = self.theme_draft;
+        let tok_idx = self.active_color_token;
+        let cur_rgb = draft.token(tok_idx);
+        let ph = self.picker_h;
+        let ps_val = self.picker_s;
+        let pv = self.picker_v;
+        let studio_open = self.creating_theme;
+        let studio_msg = self.theme_studio_msg.clone();
+        let bar_w = seg_w - 22.0;
+        let hue_segs = 18usize;
+        let sv_segs = 12usize;
 
         div()
             .id("dc-settings-scroll")
@@ -1644,14 +1715,46 @@ impl DcIslandView {
                             .when(!self.cfg.sync_rustyfiles_theme, |el| {
                                 el.child(
                                     div()
+                                        .pt(px(5.0))
+                                        .mt(px(3.0))
+                                        .border_t_1()
+                                        .border_color(p.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().text_size(px(9.6)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("THEMES"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(self.chip_btn("dc-th-new", Some(IconName::Plus), if studio_open { "Close" } else { "New" }, true, false, cx.listener(|this, _, _, cx| {
+                                                    this.creating_theme = !this.creating_theme;
+                                                    this.theme_studio_msg.clear();
+                                                    if this.expanded {
+                                                        let (tw, th, ty, tr) = this.target_geometry(PillState::Expanded);
+                                                        this.rig.set_capsule(tw, th, ty, tr, true, this.motion_preset());
+                                                    }
+                                                    cx.notify();
+                                                })))
+                                                .child(self.chip_btn("dc-th-dir", Some(IconName::Folder), "Folder", false, false, cx.listener(|_, _, _, _| {
+                                                    let dir = theme::custom_themes_dir();
+                                                    let _ = std::fs::create_dir_all(&dir);
+                                                    platform::open_folder(&dir.to_string_lossy());
+                                                }))),
+                                        ),
+                                )
+                                // Built-in themes (starts with OLED so OLED + Liquid buttons work right out of the box!)
+                                .child(
+                                    div()
                                         .flex()
                                         .flex_wrap()
                                         .gap(px(5.0))
-                                        .children(builtins.into_iter().chain(rf_packs.into_iter().take(6)).enumerate().map(|(i, th)| {
+                                        .children(builtins.into_iter().enumerate().map(|(i, th)| {
                                             let active = p.active_theme_id == th.id;
                                             let tid = th.id.clone();
                                             div()
-                                                .id(ElementId::Name(format!("dc-th-{i}").into()))
+                                                .id(ElementId::Name(format!("dc-th-b-{i}").into()))
                                                 .px(px(7.5))
                                                 .py(px(3.5))
                                                 .rounded(px(8.0))
@@ -1672,6 +1775,321 @@ impl DcIslandView {
                                                 .child(div().text_size(px(9.8)).text_color(if active { p.accent } else { p.text }).child(th.label))
                                         })),
                                 )
+                                // Custom themes saved by the user
+                                .when(!customs.is_empty(), |el2| {
+                                    el2.child(div().pt(px(4.0)).text_size(px(9.2)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("CUSTOM THEMES"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .children(customs.into_iter().enumerate().map(|(i, th)| {
+                                                    let active = p.active_theme_id == th.id;
+                                                    let tid = th.id.clone();
+                                                    let tid_del = th.id.clone();
+                                                    div()
+                                                        .id(ElementId::Name(format!("dc-th-c-{i}").into()))
+                                                        .pl(px(7.5))
+                                                        .pr(px(4.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(if active { p.accent_soft } else { p.input_bg })
+                                                        .border_1()
+                                                        .border_color(if active { p.accent } else { p.border })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.cfg.theme_pick = tid.clone();
+                                                            this.cfg.pre_sync_theme_pick = tid.clone();
+                                                            config::save(&this.cfg);
+                                                            this.reload_theme_now(Some(window), cx);
+                                                        }))
+                                                        .child(div().w(px(10.0)).h(px(10.0)).rounded(px(99.0)).bg(rgb(th.bg_hex)).border_1().border_color(p.border_strong).flex().items_center().justify_center().child(div().w(px(4.5)).h(px(4.5)).rounded(px(99.0)).bg(rgb(th.accent_hex))))
+                                                        .child(div().text_size(px(9.8)).text_color(if active { p.accent } else { p.text }).child(th.label))
+                                                        .child(
+                                                            div()
+                                                                .id(ElementId::Name(format!("dc-th-del-{i}").into()))
+                                                                .w(px(16.0))
+                                                                .h(px(16.0))
+                                                                .rounded(px(5.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .hover(|s| s.bg(p.danger_bg))
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    let _ = theme::delete_custom_theme(&tid_del);
+                                                                    if this.cfg.theme_pick == tid_del {
+                                                                        this.cfg.theme_pick = "builtin:oled".into();
+                                                                        config::save(&this.cfg);
+                                                                    }
+                                                                    this.reload_theme_now(Some(window), cx);
+                                                                }))
+                                                                .child(vec_icon(IconName::X, 9.5, p.text_muted)),
+                                                        )
+                                                })),
+                                        )
+                                })
+                                // RustyFiles packs (when installed)
+                                .when(!rf_packs.is_empty(), |el2| {
+                                    el2.child(div().pt(px(4.0)).text_size(px(9.2)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("RUSTYFILES PACKS"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .children(rf_packs.into_iter().take(6).enumerate().map(|(i, th)| {
+                                                    let active = p.active_theme_id == th.id;
+                                                    let tid = th.id.clone();
+                                                    div()
+                                                        .id(ElementId::Name(format!("dc-th-r-{i}").into()))
+                                                        .px(px(7.5))
+                                                        .py(px(3.5))
+                                                        .rounded(px(8.0))
+                                                        .bg(if active { p.accent_soft } else { p.input_bg })
+                                                        .border_1()
+                                                        .border_color(if active { p.accent } else { p.border })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.cfg.theme_pick = tid.clone();
+                                                            this.cfg.pre_sync_theme_pick = tid.clone();
+                                                            config::save(&this.cfg);
+                                                            this.reload_theme_now(Some(window), cx);
+                                                        }))
+                                                        .child(div().w(px(10.0)).h(px(10.0)).rounded(px(99.0)).bg(rgb(th.bg_hex)).border_1().border_color(p.border_strong).flex().items_center().justify_center().child(div().w(px(4.5)).h(px(4.5)).rounded(px(99.0)).bg(rgb(th.accent_hex))))
+                                                        .child(div().text_size(px(9.8)).text_color(if active { p.accent } else { p.text }).child(th.label))
+                                                })),
+                                        )
+                                })
+                                // Inline 6-Token HSV Custom Theme Studio (mirrors HyperGit!)
+                                .when(studio_open, |el2| {
+                                    let tok_labels = [(0usize, "Accent"), (1, "Window"), (2, "Card"), (3, "Input"), (4, "Text"), (5, "Border")];
+                                    el2.child(
+                                        div()
+                                            .mt(px(6.0))
+                                            .p(px(10.0))
+                                            .rounded(px(12.0))
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.accent_border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(7.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(vec_icon(IconName::Paintbrush, 12.5, p.accent))
+                                                            .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Custom Theme Studio")),
+                                                    )
+                                                    .child(self.chip_btn("dc-th-harm", Some(IconName::WandSparkles), "Harmonize", false, false, cx.listener(|this, _, _, cx| {
+                                                        this.theme_draft = CustomThemeDraft::harmonize(this.theme_draft.accent, this.theme_draft.window_bg);
+                                                        let (h, s, v) = theme::rgb_to_hsv(this.theme_draft.token(this.active_color_token));
+                                                        this.picker_h = h;
+                                                        this.picker_s = s;
+                                                        this.picker_v = v;
+                                                        cx.notify();
+                                                    }))),
+                                            )
+                                            .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_name_input).appearance(false)))
+                                            // 6 Token chips
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(4.0))
+                                                    .children(tok_labels.into_iter().map(|(ti, lbl)| {
+                                                        let active = tok_idx == ti;
+                                                        let col = draft.token(ti);
+                                                        div()
+                                                            .id(ElementId::Name(format!("dc-tk-{ti}").into()))
+                                                            .px(px(6.5))
+                                                            .py(px(3.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(if active { p.accent_soft } else { p.surface })
+                                                            .border_1()
+                                                            .border_color(if active { p.accent } else { p.border })
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.5))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.active_color_token = ti;
+                                                                let (h, s, v) = theme::rgb_to_hsv(this.theme_draft.token(ti));
+                                                                this.picker_h = h;
+                                                                this.picker_s = s;
+                                                                this.picker_v = v;
+                                                                cx.notify();
+                                                            }))
+                                                            .child(div().w(px(9.5)).h(px(9.5)).rounded(px(99.0)).bg(rgb(col)).border_1().border_color(p.border_strong))
+                                                            .child(div().text_size(px(9.6)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if active { p.text } else { p.text_dim }).child(lbl))
+                                                    })),
+                                            )
+                                            // Visual HSV Picker
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .text_size(px(9.4))
+                                                            .child(div().text_color(p.text_muted).child("COLOR PICKER"))
+                                                            .child(
+                                                                div()
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(p.surface)
+                                                                    .border_1()
+                                                                    .border_color(p.border)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.5))
+                                                                    .child(div().w(px(8.5)).h(px(8.5)).rounded(px(99.0)).bg(rgb(cur_rgb)))
+                                                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("#{cur_rgb:06X}"))),
+                                                            ),
+                                                    )
+                                                    // Hue bar
+                                                    .child(
+                                                        div()
+                                                            .id("dc-hsv-h")
+                                                            .relative()
+                                                            .w(px(bar_w))
+                                                            .h(px(16.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                                this.active_slider = Some(ActiveSlider::ColorHue);
+                                                                let (cx_px, _) = platform::cursor_pos();
+                                                                let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                                this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                            }))
+                                                            .child(div().w_full().h(px(9.0)).rounded(px(99.0)).overflow_hidden().flex().children((0..hue_segs).map(|hi| {
+                                                                div().flex_1().h_full().bg(rgb(theme::hsv_to_rgb(hi as f32 * (360.0 / hue_segs as f32), 0.92, 0.98)))
+                                                            })))
+                                                            .child(render_crystal_thumb(&p, bar_w, (ph / 359.0).clamp(0.0, 1.0), self.active_slider == Some(ActiveSlider::ColorHue))),
+                                                    )
+                                                    // Saturation bar
+                                                    .child(
+                                                        div()
+                                                            .id("dc-hsv-s")
+                                                            .relative()
+                                                            .w(px(bar_w))
+                                                            .h(px(16.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                                this.active_slider = Some(ActiveSlider::ColorSat);
+                                                                let (cx_px, _) = platform::cursor_pos();
+                                                                let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                                this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                            }))
+                                                            .child(div().w_full().h(px(9.0)).rounded(px(99.0)).overflow_hidden().flex().children((0..sv_segs).map(|si| {
+                                                                div().flex_1().h_full().bg(rgb(theme::hsv_to_rgb(ph, si as f32 / (sv_segs - 1) as f32, pv.max(0.2))))
+                                                            })))
+                                                            .child(render_crystal_thumb(&p, bar_w, ps_val.clamp(0.0, 1.0), self.active_slider == Some(ActiveSlider::ColorSat))),
+                                                    )
+                                                    // Value / Brightness bar
+                                                    .child(
+                                                        div()
+                                                            .id("dc-hsv-v")
+                                                            .relative()
+                                                            .w(px(bar_w))
+                                                            .h(px(16.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                                this.active_slider = Some(ActiveSlider::ColorVal);
+                                                                let (cx_px, _) = platform::cursor_pos();
+                                                                let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                                this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                            }))
+                                                            .child(div().w_full().h(px(9.0)).rounded(px(99.0)).overflow_hidden().flex().children((0..sv_segs).map(|vi| {
+                                                                div().flex_1().h_full().bg(rgb(theme::hsv_to_rgb(ph, ps_val, vi as f32 / (sv_segs - 1) as f32)))
+                                                            })))
+                                                            .child(render_crystal_thumb(&p, bar_w, pv.clamp(0.0, 1.0), self.active_slider == Some(ActiveSlider::ColorVal))),
+                                                    ),
+                                            )
+                                            // Live Preview Strip
+                                            .child(
+                                                div()
+                                                    .p(px(8.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(rgb(draft.window_bg))
+                                                    .border_1()
+                                                    .border_color(rgb(draft.border))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .px(px(8.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(rgb(draft.card_bg))
+                                                            .border_1()
+                                                            .border_color(rgb(draft.border))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(draft.accent)))
+                                                            .child(div().text_size(px(9.8)).text_color(rgb(draft.text)).child("Live Preview")),
+                                                    )
+                                                    .child(div().px(px(7.0)).py(px(2.5)).rounded(px(6.0)).bg(rgb(draft.accent)).text_size(px(9.2)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x070E14)).child("Button")),
+                                            )
+                                            .when(!studio_msg.is_empty(), |m| {
+                                                m.child(div().text_size(px(9.4)).text_color(p.danger).child(studio_msg))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap(px(6.0))
+                                                    .child(self.chip_btn("dc-th-cancel", None, "Cancel", false, false, cx.listener(|this, _, _, cx| {
+                                                        this.creating_theme = false;
+                                                        this.theme_studio_msg.clear();
+                                                        cx.notify();
+                                                    })))
+                                                    .child(self.chip_btn("dc-th-save", Some(IconName::Check), "Save & Apply", true, false, cx.listener(|this, _, window, cx| {
+                                                        let name = this.theme_name_input.read(cx).value().to_string();
+                                                        match theme::save_custom_theme_full(&name, &this.theme_draft) {
+                                                            Ok(new_id) => {
+                                                                this.cfg.theme_pick = new_id.clone();
+                                                                this.cfg.pre_sync_theme_pick = new_id;
+                                                                this.cfg.sync_rustyfiles_theme = false;
+                                                                config::save(&this.cfg);
+                                                                this.creating_theme = false;
+                                                                this.theme_studio_msg.clear();
+                                                                this.reload_theme_now(Some(window), cx);
+                                                            }
+                                                            Err(e) => {
+                                                                this.theme_studio_msg = e;
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    }))),
+                                            ),
+                                    )
+                                })
                             }),
                     )
                     // ---- FEATURES & BEHAVIOR ----

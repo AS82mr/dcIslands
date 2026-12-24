@@ -598,6 +598,19 @@ pub mod platform {
         }
     }
 
+    pub fn open_folder(dir: &str) -> bool {
+        let p = dir.trim();
+        if p.is_empty() {
+            return false;
+        }
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(p).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let h = ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL);
+            (h.0 as isize) > 32
+        }
+    }
+
     #[allow(dead_code)]
     pub fn open_url(url: &str) -> bool {
         let u = url.trim();

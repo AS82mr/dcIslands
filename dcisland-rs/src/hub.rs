@@ -26,6 +26,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HubInfoFile {
+    #[allow(dead_code)]
     pub port: u16,
     pub pid: u32,
     pub version: String,
@@ -98,6 +99,7 @@ fn default_true() -> bool {
 }
 
 pub struct AddonHub {
+    #[allow(dead_code)]
     pub port: u16,
     addons: Arc<Mutex<HashMap<String, ConnectedAddon>>>,
     pending_toasts: Arc<Mutex<Vec<ToastItem>>>,

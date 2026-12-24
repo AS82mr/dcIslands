@@ -42,7 +42,8 @@ Companion addons register themselves cleanly in the dedicated **Addons** tab ove
 
 ## What It Does
 
-- **OLED Default &amp; Clean Minimalism:** Pure `#000000` OLED surface by default with sleek adaptive per-tab heights and guaranteed tab-indicator sync.
+- **OLED Theme + Liquid Buttons &amp; Custom Theme Studio:** Pure `#000000` **OLED** pairs natively with **Liquid** glass optical buttons out of the box — plus 8 standalone built-in themes (`OLED`, `Pitch Black`, `Default`, `Midnight`, `Amber`, `Emerald`, `Rose`, `Nord`) and an inline 6-token HSV **Custom Theme Studio** (`%APPDATA%\dcisland\themes`).
+- **Zero-Bounce Seeking &amp; Smooth Playback:** Optimistic seek locking prevents stale SMTC polls from jumping the progress bar back while seeking.
 - **Clickable Notifications:** Clicking a Windows or addon notification focuses or launches its source app directly (`EnumWindows` focus + `IApplicationActivationManager` fallback for UWP/MSIX).
 - **Vertical Left/Right Edge Snapping:** Snapping to the Left or Right screen edge rotates the collapsed pill into a flush vertical capsule (`0px` gap) with vertical progress/HUD bars.
 - **Click or Hover to Open:** Off by default (click required so the pill stays out of your way); flip **Expand on hover** in Settings to open automatically when hovering.

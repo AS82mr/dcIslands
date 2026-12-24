@@ -354,7 +354,7 @@ fn main() {
                                         enter_since = None;
                                     }
                                 }
-                            } else if !v.cfg.pinned_open && now >= v.grace_until {
+                            } else if !v.cfg.pinned_open && !v.interaction_locked(window, cx) && now >= v.grace_until {
                                 let (pl, pt, pw, ph) = v.active_pill_screen_rect((l, t, r, b));
                                 let pad = 18.0 * scale;
                                 let rx0 = l as f32 + pl * scale - pad;

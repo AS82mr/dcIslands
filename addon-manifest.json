@@ -1,7 +1,7 @@
 {
   "id": "dcisland",
   "name": "dcIsland",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "license": "MIT",
   "by": "community",
   "author": "AS82mr",
@@ -9,9 +9,9 @@
   "source": "https://github.com/AS82mr/dcIslands",
   "repository": "https://github.com/AS82mr/dcIslands",
   "icon": "https://raw.githubusercontent.com/AS82mr/dcIslands/main/assets/dcisland-256.png",
-  "summary": "Minimal OLED Dynamic Island & companion hub for Windows and RustyFiles: compact music controls, clickable notifications, vertical side-edge snapping, hardware volume/brightness/keyboard HUDs, and connected addons like HyperGit.",
-  "description": "A minimalist pure-black OLED Dynamic Island desktop bar that sits on the top edge (floating Dynamic Island pill or flush MacBook-style Notch), snaps vertically flush to the left or right edge, or floats anywhere on screen. Keep it clean like iPhone/MacBook: compact audio playback with transport controls above the seek bar and automatic high-contrast album-art accents, instant pop-up HUDs when you press volume, display brightness, or keyboard backlight keys, clickable Windows 11 & addon notifications that focus or launch the source app, and a dedicated Addons tab for companions like HyperGit. Toggle between click-to-open and expand-on-hover in Settings.",
-  "usage": "Launch dcIsland and click (or enable Expand on hover in Settings) to open Media, Notifications, Addons, and Settings. Scroll directly over the collapsed pill to adjust volume, click any notification to open its source app, drag to reposition or snap flush to Top, Left, or Right edges, and switch between Dynamic Island and MacBook Notch styles in Settings. Press Ctrl+Alt+I to toggle from anywhere.",
+  "summary": "Pure-black OLED Dynamic Island with Liquid Glass buttons, 8 built-in themes, Custom Theme Studio, compact music controls, clickable notifications, vertical side snapping, and companion hub for HyperGit.",
+  "description": "A minimalist pure-black OLED Dynamic Island desktop bar that pairs true #000000 OLED with Liquid Glass optical buttons by default — complete with 8 standalone built-in themes (works with or without RustyFiles), an inline 6-token HSV Custom Theme Studio, and optional RustyFiles theme pack sync. Compact audio playback with transport controls above a zero-bounce seek bar, instant pop-up HUDs for volume, display brightness, and keyboard backlight, clickable Windows 11 & addon notifications that open the source app, vertical flush left/right edge snapping, and a dedicated Addons tab for companions like HyperGit.",
+  "usage": "Launch dcIsland and click (or enable Expand on hover in Settings) to open Media, Notifications, Addons, and Settings. Pair the OLED theme with Liquid buttons right out of the box, or click + New under Themes to craft custom 6-token themes with live HSV sliders. Scroll over the collapsed pill to adjust volume, click any notification to open its source app, and drag to snap flush to Top, Left, or Right edges. Press Ctrl+Alt+I to toggle from anywhere.",
   "platform": ["windows-x64"],
   "engine": "rf-gpui (DirectX 11)",
   "launch": {

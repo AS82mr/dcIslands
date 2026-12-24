@@ -136,6 +136,7 @@ impl MediaService {
 
                 if let Some(ref m) = mgr {
                     let mut did_cmd = false;
+                    let mut did_seek = false;
                     let mut run_cmd = |cmd: MediaCmd| {
                         if matches!(cmd, MediaCmd::Poke) {
                             did_cmd = true;
@@ -154,6 +155,7 @@ impl MediaService {
                                     let _ = sess.TrySkipPreviousAsync().and_then(|op| op.join());
                                 }
                                 MediaCmd::Seek(secs) => {
+                                    did_seek = true;
                                     let ticks = (secs.max(0.0) * 10_000_000.0).round() as i64;
                                     let _ = sess.TryChangePlaybackPositionAsync(ticks).and_then(|op| op.join());
                                 }
@@ -168,7 +170,9 @@ impl MediaService {
                         }
                     }
 
-                    if did_cmd {
+                    if did_seek {
+                        thread::sleep(Duration::from_millis(90));
+                    } else if did_cmd {
                         thread::sleep(Duration::from_millis(45));
                     }
 

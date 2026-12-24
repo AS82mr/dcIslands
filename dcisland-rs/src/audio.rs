@@ -30,6 +30,7 @@ impl Default for AudioState {
 enum AudioCmd {
     SetVolume(f32),
     Adjust(f32),
+    #[allow(dead_code)]
     ToggleMute,
     Poke,
 }
@@ -136,6 +137,7 @@ impl AudioService {
         let _ = self.tx.send(AudioCmd::Adjust(delta));
     }
 
+    #[allow(dead_code)]
     pub fn toggle_mute(&self) {
         let _ = self.tx.send(AudioCmd::ToggleMute);
     }
